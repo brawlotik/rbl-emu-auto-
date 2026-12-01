@@ -1,109 +1,141 @@
+
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 
 local player = Players.LocalPlayer
 
--- НАСТРОЙКИ
-local TARGET_INDEX = 8                 -- 8 или 12
-local HEIGHT = 300                     -- высота платформы над монетой (studs)
-local PLATFORM_LIFETIME = 10           -- сколько секунд живёт платформа
-local REST_TIME = 2                    -- пауза между подъёмами
-local HITBOX_WIDTH = 30                -- ширина хитбокса монеты
-local PLATFORM_SIZE = Vector3.new(20, 2, 20)
-local LEAVE_WHEN_COLLECTED = true      -- спуститься раньше, если монета пропала
-local TOGGLE_KEY = Enum.KeyCode.X      -- вкл/выкл
+local TARGET_INDEX = 8
+local DEPTH = 6
+local COIN_HITBOX = 40
+local KILLER_DISTANCE = 25
+local TOGGLE_KEY = Enum.KeyCode.X
 
 local enabled = true
+local originalSizes = {}
 
 local function getPart(obj)
     if obj:IsA("BasePart") then return obj end
     return obj:FindFirstChildWhichIsA("BasePart", true)
 end
 
-local function getHRP()
-    local char = player.Character
-    return char and char:FindFirstChild("HumanoidRootPart")
+local function getPosition(obj)
+    if obj:IsA("Model") then
+        return obj:GetPivot().Position
+    end
+    return obj.Position
 end
 
-local function run(coin)
-    local hrp = getHRP()
-    local part = getPart(coin)
-    if not (hrp and part) then return end
+-- Поиск StalkerBody независимо от ника
+local function getKillerBodies()
+    local bodies = {}
 
-    local returnCFrame = hrp.CFrame
-
-    -- платформа (создаётся только у тебя на клиенте)
-    local platform = Instance.new("Part")
-    platform.Name = "TempPlatform"
-    platform.Anchored = true
-    platform.CanCollide = true
-    platform.Size = PLATFORM_SIZE
-    platform.Transparency = 0.7
-    platform.Position = part.Position + Vector3.new(0, HEIGHT, 0)
-    platform.Parent = workspace
-
-    -- хитбокс монеты тянется вверх до платформы
-    local oldSize, oldCollide = part.Size, part.CanCollide
-    part.Size = Vector3.new(HITBOX_WIDTH, HEIGHT * 2 + 20, HITBOX_WIDTH)
-    part.CanCollide = false
-    part.CanTouch = true
-
-    local standPos = platform.Position + Vector3.new(0, PLATFORM_SIZE.Y / 2 + 3.5, 0)
-    local lastTouch = 0
-
-    local conn = RunService.Heartbeat:Connect(function()
-        local h = getHRP()
-        if not h then return end
-
-        h.CFrame = CFrame.new(standPos)
-        h.AssemblyLinearVelocity = Vector3.zero
-
-        -- подстраховка для сбора (только в экзекуторе)
-        if firetouchinterest and part.Parent and os.clock() - lastTouch > 0.2 then
-            lastTouch = os.clock()
-            firetouchinterest(h, part, 0)
-            firetouchinterest(h, part, 1)
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj.Name == "StalkerBody" and obj:IsA("BasePart") then
+            table.insert(bodies, obj)
         end
-    end)
-
-    local startTime = os.clock()
-    while enabled and os.clock() - startTime < PLATFORM_LIFETIME do
-        if LEAVE_WHEN_COLLECTED and not part.Parent then break end
-        task.wait(0.1)
     end
 
-    conn:Disconnect()
-
-    -- сначала возвращаем персонажа вниз, потом убираем платформу
-    local h = getHRP()
-    if h then
-        h.CFrame = returnCFrame
-        h.AssemblyLinearVelocity = Vector3.zero
-    end
-    platform:Destroy()
-
-    if part.Parent then
-        part.Size = oldSize
-        part.CanCollide = oldCollide
-    end
+    return bodies
 end
 
-task.spawn(function()
-    while true do
-        if enabled then
-            local mapCoins = workspace:FindFirstChild("MapCoins")
-            local coin = mapCoins and mapCoins:GetChildren()[TARGET_INDEX]
-            if coin then
-                run(coin)
-                task.wait(REST_TIME)
+-- Проверка расстояния от убийцы до монеты
+local function isKillerNearCoin(coin)
+    local coinPos = getPosition(coin)
+
+    for _, body in ipairs(getKillerBodies()) do
+        if body.Parent then
+            local distance = (body.Position - coinPos).Magnitude
+
+            if distance <= KILLER_DISTANCE then
+                return true
             end
         end
-        task.wait(0.25)
+    end
+
+    return false
+end
+
+local function expandHitbox(part)
+    if not originalSizes[part] then
+        originalSizes[part] = part.Size
+    end
+
+    part.Size = Vector3.new(
+        COIN_HITBOX,
+        COIN_HITBOX,
+        COIN_HITBOX
+    )
+
+    part.CanTouch = true
+end
+
+local function restoreHitboxes()
+    for part, size in pairs(originalSizes) do
+        if part and part.Parent then
+            part.Size = size
+        end
+    end
+
+    table.clear(originalSizes)
+end
+
+-- Телепорт к монете
+RunService.Heartbeat:Connect(function()
+    if not enabled then return end
+
+    local char = player.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+
+    local mapCoins = workspace:FindFirstChild("MapCoins")
+    local coin = mapCoins and mapCoins:GetChildren()[TARGET_INDEX]
+
+    if not (hrp and coin) then return end
+
+    -- Не приближаемся к опасной монете
+    if isKillerNearCoin(coin) then
+        return
+    end
+
+    local part = getPart(coin)
+    if not part then return end
+
+    expandHitbox(part)
+
+    hrp.CFrame = CFrame.new(
+        getPosition(coin) - Vector3.new(0, DEPTH, 0)
+    )
+
+    hrp.AssemblyLinearVelocity = Vector3.zero
+    hrp.AssemblyAngularVelocity = Vector3.zero
+
+    if firetouchinterest then
+        firetouchinterest(hrp, part, 0)
+        firetouchinterest(hrp, part, 1)
     end
 end)
 
+-- Noclip
+RunService.Stepped:Connect(function()
+    if not enabled then return end
+
+    local char = player.Character
+    if not char then return end
+
+    for _, p in ipairs(char:GetDescendants()) do
+        if p:IsA("BasePart") then
+            p.CanCollide = false
+        end
+    end
+end)
+
+-- Включение / выключение на X
 UserInputService.InputBegan:Connect(function(input, gpe)
     if gpe or input.KeyCode ~= TOGGLE_KEY then return end
+
     enabled = not enabled
+
+    if not enabled then
+        restoreHitboxes()
+    end
 end)
