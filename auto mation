@@ -1,18 +1,48 @@
 
+--==================================================
+-- RAYFIELD
+--==================================================
+
+local Rayfield = loadstring(game:HttpGet(
+    'https://sirius.menu/rayfield'
+))()
+
+local Window = Rayfield:CreateWindow({
+    Name = "Stalker Automation",
+    LoadingTitle = "Automation",
+    LoadingSubtitle = "Farm System",
+    ConfigurationSaving = {
+        Enabled = false
+    }
+})
+
+local AutomationTab = Window:CreateTab("Automation", 4483362458)
+
+--==================================================
+-- SERVICES
+--==================================================
+
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
 
 local player = Players.LocalPlayer
+
+--==================================================
+-- SETTINGS
+--==================================================
 
 local TARGET_INDEX = 8
 local DEPTH = 6
 local COIN_HITBOX = 40
 local KILLER_DISTANCE = 25
-local TOGGLE_KEY = Enum.KeyCode.X
 
-local enabled = true
+local enabled = false
 local originalSizes = {}
+local originalCollisions = {}
+
+--==================================================
+-- FUNCTIONS
+--==================================================
 
 local function getPart(obj)
     if obj:IsA("BasePart") then
@@ -31,14 +61,19 @@ local function getPosition(obj)
 end
 
 -- Проверка собственной роли
+
 local function isSelfStalker()
     local char = player.Character
-    if not char then return false end
+
+    if not char then
+        return false
+    end
 
     return char:FindFirstChild("StalkerBody", true) ~= nil
 end
 
--- Поиск чужих сталкеров
+-- Поиск других сталкеров
+
 local function isKillerNearCoin(coin)
     local coinPos = getPosition(coin)
     local char = player.Character
@@ -47,7 +82,6 @@ local function isKillerNearCoin(coin)
         if obj.Name == "StalkerBody"
             and obj:IsA("BasePart") then
 
-            -- Игнорируем собственного персонажа
             if not (char and obj:IsDescendantOf(char)) then
                 local distance =
                     (obj.Position - coinPos).Magnitude
@@ -63,6 +97,7 @@ local function isKillerNearCoin(coin)
 end
 
 -- Расширение хитбокса
+
 local function expandHitbox(part)
     if not originalSizes[part] then
         originalSizes[part] = part.Size
@@ -77,7 +112,8 @@ local function expandHitbox(part)
     part.CanTouch = true
 end
 
--- Восстановление размеров
+-- Восстановление хитбоксов
+
 local function restoreHitboxes()
     for part, size in pairs(originalSizes) do
         if part and part.Parent then
@@ -88,12 +124,46 @@ local function restoreHitboxes()
     table.clear(originalSizes)
 end
 
--- Основной цикл
+--==================================================
+-- NOCLIP
+--==================================================
+
+local function setNoclip(state)
+    local char = player.Character
+    if not char then return end
+
+    for _, p in ipairs(char:GetDescendants()) do
+        if p:IsA("BasePart") then
+
+            if state then
+                if originalCollisions[p] == nil then
+                    originalCollisions[p] = p.CanCollide
+                end
+
+                p.CanCollide = false
+            else
+                if originalCollisions[p] ~= nil then
+                    p.CanCollide = originalCollisions[p]
+                    originalCollisions[p] = nil
+                end
+            end
+        end
+    end
+end
+
+--==================================================
+-- FARM LOOP
+--==================================================
+
 RunService.Heartbeat:Connect(function()
+
     if not enabled then return end
 
-    -- Не работаем, если сам стал сталкером
-    if isSelfStalker() then return end
+    -- Не фармим, если сами сталкер
+
+    if isSelfStalker() then
+        return
+    end
 
     local char = player.Character
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -101,9 +171,12 @@ RunService.Heartbeat:Connect(function()
     local mapCoins = workspace:FindFirstChild("MapCoins")
     local coin = mapCoins and mapCoins:GetChildren()[TARGET_INDEX]
 
-    if not (hrp and coin) then return end
+    if not (hrp and coin) then
+        return
+    end
 
-    -- Проверка опасности возле монеты
+    -- Проверка опасности
+
     if isKillerNearCoin(coin) then
         return
     end
@@ -111,9 +184,12 @@ RunService.Heartbeat:Connect(function()
     local part = getPart(coin)
     if not part then return end
 
+    -- Хитбокс
+
     expandHitbox(part)
 
     -- Телепорт
+
     hrp.CFrame = CFrame.new(
         getPosition(coin) - Vector3.new(0, DEPTH, 0)
     )
@@ -121,36 +197,67 @@ RunService.Heartbeat:Connect(function()
     hrp.AssemblyLinearVelocity = Vector3.zero
     hrp.AssemblyAngularVelocity = Vector3.zero
 
+    -- Сбор монеты
+
     if firetouchinterest then
         firetouchinterest(hrp, part, 0)
         firetouchinterest(hrp, part, 1)
     end
+
 end)
 
--- Noclip
+--==================================================
+-- NOCLIP LOOP
+--==================================================
+
 RunService.Stepped:Connect(function()
-    if not enabled then return end
-    if isSelfStalker() then return end
 
-    local char = player.Character
-    if not char then return end
-
-    for _, p in ipairs(char:GetDescendants()) do
-        if p:IsA("BasePart") then
-            p.CanCollide = false
-        end
-    end
-end)
-
--- Переключение X
-UserInputService.InputBegan:Connect(function(input, gpe)
-    if gpe or input.KeyCode ~= TOGGLE_KEY then
+    if not enabled or isSelfStalker() then
+        setNoclip(false)
         return
     end
 
-    enabled = not enabled
+    setNoclip(true)
 
-    if not enabled then
-        restoreHitboxes()
-    end
 end)
+
+--==================================================
+-- FARM TOGGLE
+--==================================================
+
+AutomationTab:CreateToggle({
+    Name = "Farm",
+    CurrentValue = false,
+    Flag = "FarmToggle",
+
+    Callback = function(Value)
+
+        enabled = Value
+
+        if not enabled then
+            restoreHitboxes()
+            setNoclip(false)
+        end
+
+    end
+})
+
+--==================================================
+-- CHARACTER RESPAWN
+--==================================================
+
+player.CharacterAdded:Connect(function()
+
+    table.clear(originalCollisions)
+
+end)
+
+--==================================================
+-- NOTIFICATION
+--==================================================
+
+Rayfield:Notify({
+    Title = "Automation",
+    Content = "Farm interface loaded!",
+    Duration = 4
+})
