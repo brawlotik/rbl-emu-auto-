@@ -31,10 +31,11 @@ local player = Players.LocalPlayer
 -- SETTINGS
 --==================================================
 
-local TARGET_INDEX = 8
 local DEPTH = 6
-local COIN_HITBOX = 40
+local COIN_HITBOX = 5
 local KILLER_DISTANCE = 25
+
+local SAFE_POSITION = Vector3.new(268, 11, -34)
 
 local enabled = false
 local originalSizes = {}
@@ -72,7 +73,7 @@ local function isSelfStalker()
     return char:FindFirstChild("StalkerBody", true) ~= nil
 end
 
--- Поиск других сталкеров
+-- Проверка убийцы возле монеты
 
 local function isKillerNearCoin(coin)
     local coinPos = getPosition(coin)
@@ -96,7 +97,45 @@ local function isKillerNearCoin(coin)
     return false
 end
 
--- Расширение хитбокса
+-- Поиск ближайшей безопасной монеты
+
+local function getNearestSafeCoin(hrp)
+    local mapCoins = workspace:FindFirstChild("MapCoins")
+
+    if not mapCoins then
+        return nil, false
+    end
+
+    local coins = mapCoins:GetChildren()
+
+    -- Монет вообще нет
+    if #coins == 0 then
+        return nil, true
+    end
+
+    local nearestCoin = nil
+    local nearestDistance = math.huge
+
+    for _, coin in ipairs(coins) do
+        local part = getPart(coin)
+
+        if part and not isKillerNearCoin(coin) then
+            local distance =
+                (hrp.Position - getPosition(coin)).Magnitude
+
+            if distance < nearestDistance then
+                nearestDistance = distance
+                nearestCoin = coin
+            end
+        end
+    end
+
+    return nearestCoin, false
+end
+
+--==================================================
+-- HITBOX
+--==================================================
 
 local function expandHitbox(part)
     if not originalSizes[part] then
@@ -111,8 +150,6 @@ local function expandHitbox(part)
 
     part.CanTouch = true
 end
-
--- Восстановление хитбоксов
 
 local function restoreHitboxes()
     for part, size in pairs(originalSizes) do
@@ -141,6 +178,7 @@ local function setNoclip(state)
                 end
 
                 p.CanCollide = false
+
             else
                 if originalCollisions[p] ~= nil then
                     p.CanCollide = originalCollisions[p]
@@ -159,7 +197,7 @@ RunService.Heartbeat:Connect(function()
 
     if not enabled then return end
 
-    -- Не фармим, если сами сталкер
+    -- Не работаем, если сам сталкер
 
     if isSelfStalker() then
         return
@@ -168,27 +206,40 @@ RunService.Heartbeat:Connect(function()
     local char = player.Character
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
 
-    local mapCoins = workspace:FindFirstChild("MapCoins")
-    local coin = mapCoins and mapCoins:GetChildren()[TARGET_INDEX]
+    if not hrp then return end
 
-    if not (hrp and coin) then
+    -- Ищем ближайшую безопасную монету
+
+    local coin, noCoins = getNearestSafeCoin(hrp)
+
+    -- Если монет больше нет, идём в безопасную локацию
+
+    if noCoins then
+
+        if (hrp.Position - SAFE_POSITION).Magnitude > 3 then
+            hrp.CFrame = CFrame.new(SAFE_POSITION)
+
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+        end
+
         return
     end
 
-    -- Проверка опасности
+    -- Если все монеты опасны, остаёмся на месте
 
-    if isKillerNearCoin(coin) then
+    if not coin then
         return
     end
 
     local part = getPart(coin)
     if not part then return end
 
-    -- Хитбокс
+    -- Расширяем хитбокс
 
     expandHitbox(part)
 
-    -- Телепорт
+    -- Телепорт к монете
 
     hrp.CFrame = CFrame.new(
         getPosition(coin) - Vector3.new(0, DEPTH, 0)
@@ -247,9 +298,7 @@ AutomationTab:CreateToggle({
 --==================================================
 
 player.CharacterAdded:Connect(function()
-
     table.clear(originalCollisions)
-
 end)
 
 --==================================================
@@ -258,6 +307,6 @@ end)
 
 Rayfield:Notify({
     Title = "Automation",
-    Content = "Farm interface loaded!",
+    Content = "Farm System Loaded!",
     Duration = 4
 })
