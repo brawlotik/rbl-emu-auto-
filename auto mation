@@ -15,7 +15,10 @@ local enabled = true
 local originalSizes = {}
 
 local function getPart(obj)
-    if obj:IsA("BasePart") then return obj end
+    if obj:IsA("BasePart") then
+        return obj
+    end
+
     return obj:FindFirstChildWhichIsA("BasePart", true)
 end
 
@@ -23,32 +26,35 @@ local function getPosition(obj)
     if obj:IsA("Model") then
         return obj:GetPivot().Position
     end
+
     return obj.Position
 end
 
--- Поиск StalkerBody независимо от ника
-local function getKillerBodies()
-    local bodies = {}
+-- Проверка собственной роли
+local function isSelfStalker()
+    local char = player.Character
+    if not char then return false end
 
-    for _, obj in ipairs(workspace:GetDescendants()) do
-        if obj.Name == "StalkerBody" and obj:IsA("BasePart") then
-            table.insert(bodies, obj)
-        end
-    end
-
-    return bodies
+    return char:FindFirstChild("StalkerBody", true) ~= nil
 end
 
--- Проверка расстояния от убийцы до монеты
+-- Поиск чужих сталкеров
 local function isKillerNearCoin(coin)
     local coinPos = getPosition(coin)
+    local char = player.Character
 
-    for _, body in ipairs(getKillerBodies()) do
-        if body.Parent then
-            local distance = (body.Position - coinPos).Magnitude
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj.Name == "StalkerBody"
+            and obj:IsA("BasePart") then
 
-            if distance <= KILLER_DISTANCE then
-                return true
+            -- Игнорируем собственного персонажа
+            if not (char and obj:IsDescendantOf(char)) then
+                local distance =
+                    (obj.Position - coinPos).Magnitude
+
+                if distance <= KILLER_DISTANCE then
+                    return true
+                end
             end
         end
     end
@@ -56,6 +62,7 @@ local function isKillerNearCoin(coin)
     return false
 end
 
+-- Расширение хитбокса
 local function expandHitbox(part)
     if not originalSizes[part] then
         originalSizes[part] = part.Size
@@ -70,6 +77,7 @@ local function expandHitbox(part)
     part.CanTouch = true
 end
 
+-- Восстановление размеров
 local function restoreHitboxes()
     for part, size in pairs(originalSizes) do
         if part and part.Parent then
@@ -80,9 +88,12 @@ local function restoreHitboxes()
     table.clear(originalSizes)
 end
 
--- Телепорт к монете
+-- Основной цикл
 RunService.Heartbeat:Connect(function()
     if not enabled then return end
+
+    -- Не работаем, если сам стал сталкером
+    if isSelfStalker() then return end
 
     local char = player.Character
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -92,7 +103,7 @@ RunService.Heartbeat:Connect(function()
 
     if not (hrp and coin) then return end
 
-    -- Не приближаемся к опасной монете
+    -- Проверка опасности возле монеты
     if isKillerNearCoin(coin) then
         return
     end
@@ -102,6 +113,7 @@ RunService.Heartbeat:Connect(function()
 
     expandHitbox(part)
 
+    -- Телепорт
     hrp.CFrame = CFrame.new(
         getPosition(coin) - Vector3.new(0, DEPTH, 0)
     )
@@ -118,6 +130,7 @@ end)
 -- Noclip
 RunService.Stepped:Connect(function()
     if not enabled then return end
+    if isSelfStalker() then return end
 
     local char = player.Character
     if not char then return end
@@ -129,9 +142,11 @@ RunService.Stepped:Connect(function()
     end
 end)
 
--- Включение / выключение на X
+-- Переключение X
 UserInputService.InputBegan:Connect(function(input, gpe)
-    if gpe or input.KeyCode ~= TOGGLE_KEY then return end
+    if gpe or input.KeyCode ~= TOGGLE_KEY then
+        return
+    end
 
     enabled = not enabled
 
