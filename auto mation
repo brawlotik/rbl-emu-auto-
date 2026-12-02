@@ -42,6 +42,7 @@ local cfg = {
     hitbox = 14,         -- размер хитбокса монеты (куб)
     depth = 6,           -- глубина под монетой
     fleeToSafe = true,   -- уходить на безопасную точку, если все монеты опасны
+    debug = false,       -- лог состояния в консоль (F9)
 }
 
 local SAFE_POSITION = Vector3.new(268, 11, -34)
@@ -70,6 +71,9 @@ local stalkerParts = {}
 local killerPositions = {}
 local connections = {}
 local charConn = nil
+local lastSeen = {}      -- последние известные позиции монет
+local lastStats = nil    -- статистика последней проверки монет
+local lastDebug = 0
 
 local function connect(signal, fn)
     local c = signal:Connect(fn)
@@ -262,13 +266,38 @@ local function pickCoin(fromPos, current)
     local mapCoins = workspace:FindFirstChild("MapCoins")
 
     if not mapCoins then
+        lastStats = { folder = false }
         return nil, false
     end
 
     local coins = mapCoins:GetChildren()
 
+    -- статистика для диагностики и запоминание позиций монет
+    local stats = { folder = true, total = #coins, noPart = 0, dangerous = 0, safe = 0 }
+    lastStats = stats
+
     if #coins == 0 then
         return nil, true -- монет нет вообще
+    end
+
+    table.clear(lastSeen)
+
+    for _, coin in ipairs(coins) do
+        if getPart(coin) then
+            local pos = getPosition(coin)
+
+            if #lastSeen < 30 then
+                table.insert(lastSeen, pos)
+            end
+
+            if isDangerous(pos) then
+                stats.dangerous = stats.dangerous + 1
+            else
+                stats.safe = stats.safe + 1
+            end
+        else
+            stats.noPart = stats.noPart + 1
+        end
     end
 
     local function search(skipVisited)
@@ -307,6 +336,29 @@ local function pickCoin(fromPos, current)
     end
 
     return coin, false
+end
+
+-- текст состояния для диагностики
+local function diagnose()
+    local s = lastStats
+    local coinsText
+
+    if not s then
+        coinsText = "монеты ещё не проверялись"
+    elseif not s.folder then
+        coinsText = "папки workspace.MapCoins нет"
+    else
+        coinsText = string.format(
+            "монет в MapCoins: %d (безопасных %d, рядом со сталкером %d, без части %d)",
+            s.total, s.safe or 0, s.dangerous or 0, s.noPart or 0
+        )
+    end
+
+    return string.format(
+        "режим=%s, Farm=%s, я сталкер=%s, StreamingEnabled=%s, сталкеров вижу=%d, %s",
+        mode, tostring(enabled), tostring(selfStalker),
+        tostring(workspace.StreamingEnabled), #killerPositions, coinsText
+    )
 end
 
 local function decide()
@@ -352,6 +404,10 @@ local function decide()
             holdCFrame = hrp.CFrame
         end
     end
+
+    if cfg.debug and prevMode ~= mode then
+        print("[Stalker Automation] режим:", prevMode, "->", mode, "|", diagnose())
+    end
 end
 
 task.spawn(function()
@@ -372,7 +428,36 @@ task.spawn(function()
             end
         end
 
+        -- пока ждём монеты, раз в 3 сек пишем состояние в консоль
+        if cfg.debug and enabled and os.clock() - lastDebug > 3 then
+            lastDebug = os.clock()
+            print("[Stalker Automation]", diagnose())
+        end
+
         task.wait(0.1)
+    end
+end)
+
+-- StreamingEnabled: пока мы на безопасной точке, далёкие монеты не подгружаются.
+-- Раз в секунду просим сервер подгрузить область вокруг последних известных монет.
+task.spawn(function()
+    local idx = 0
+
+    while alive do
+        if enabled and not selfStalker
+            and (mode == "safe" or mode == "idle")
+            and workspace.StreamingEnabled
+            and #lastSeen > 0 then
+
+            idx = idx % #lastSeen + 1
+            local pos = lastSeen[idx]
+
+            pcall(function()
+                player:RequestStreamAroundAsync(pos, 0.5)
+            end)
+        end
+
+        task.wait(1)
     end
 end)
 
@@ -591,6 +676,32 @@ Tab:Button({
                 Duration = 4,
             })
         end
+    end,
+})
+
+Tab:Space()
+
+Tab:Toggle({
+    Title = "Лог в консоль",
+    Desc = "Пишет состояние фарма в консоль (F9) каждые 3 сек и при смене режима",
+    Value = cfg.debug,
+    Callback = function(state)
+        cfg.debug = state
+    end,
+})
+
+Tab:Button({
+    Title = "Диагностика",
+    Desc = "Показывает, сколько монет видит скрипт и почему он стоит на месте",
+    Icon = "play",
+    Callback = function()
+        local text = diagnose()
+        print("[Stalker Automation]", text)
+        WindUI:Notify({
+            Title = "Диагностика",
+            Content = text,
+            Duration = 10,
+        })
     end,
 })
 
