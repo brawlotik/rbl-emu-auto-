@@ -1,43 +1,10 @@
 
-local Players = game:GetService("Players")
-local RunService = game:GetService("RunService")
-local TweenService = game:GetService("TweenService")
-
-local player = Players.LocalPlayer
-
---------------------------------------------------
--- SETTINGS
---------------------------------------------------
-
-local DEPTH = 6
-local COIN_HITBOX = 5
-local KILLER_DISTANCE = 35
-
-local enabled = false
-local teleportSpeed = 100
-
-local distanceMurderEnabled = false
-local safeDistance = 35
-local distanceActive = false
-
-local espEnabled = false
-local espMurder = true
-local espSurvivor = true
-
-local originalSizes = {}
-local originalCollisions = {}
-
-local farmTween = nil
-local distanceTween = nil
-
-local ESP_NAME = "StalkerESP"
-
---------------------------------------------------
--- RAYFIELD UI
---------------------------------------------------
+--==================================================
+-- RAYFIELD
+--==================================================
 
 local Rayfield = loadstring(game:HttpGet(
-    "https://sirius.menu/rayfield"
+    'https://sirius.menu/rayfield'
 ))()
 
 local Window = Rayfield:CreateWindow({
@@ -50,99 +17,138 @@ local Window = Rayfield:CreateWindow({
 })
 
 local AutomationTab = Window:CreateTab("Automation", 4483362458)
-local VisualTab = Window:CreateTab("Visual", 4483362458)
 
---------------------------------------------------
--- AUTOMATION FUNCTIONS
---------------------------------------------------
+--==================================================
+-- SERVICES
+--==================================================
 
-local function getPart(coin)
-    if coin:IsA("BasePart") then
-        return coin
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+
+local player = Players.LocalPlayer
+
+--==================================================
+-- SETTINGS
+--==================================================
+
+local DEPTH = 6
+local COIN_HITBOX = 5
+local KILLER_DISTANCE = 25
+
+local SAFE_POSITION = Vector3.new(268, 11, -34)
+
+local enabled = false
+local originalSizes = {}
+local originalCollisions = {}
+
+--==================================================
+-- FUNCTIONS
+--==================================================
+
+local function getPart(obj)
+    if obj:IsA("BasePart") then
+        return obj
     end
 
-    if coin:IsA("Model") then
-        return coin.PrimaryPart
-            or coin:FindFirstChildWhichIsA("BasePart", true)
-    end
-
-    return nil
+    return obj:FindFirstChildWhichIsA("BasePart", true)
 end
 
-local function isPlayerStalker()
-    local character = player.Character
+local function getPosition(obj)
+    if obj:IsA("Model") then
+        return obj:GetPivot().Position
+    end
 
-    if not character then
+    return obj.Position
+end
+
+-- Проверка собственной роли
+
+local function isSelfStalker()
+    local char = player.Character
+
+    if not char then
         return false
     end
 
-    return character:FindFirstChild("StalkerBody", true) ~= nil
+    return char:FindFirstChild("StalkerBody", true) ~= nil
 end
 
-local function isCoinSafe(coinPosition)
+-- Проверка убийцы возле монеты
+
+local function isKillerNearCoin(coin)
+    local coinPos = getPosition(coin)
+    local char = player.Character
+
     for _, obj in ipairs(workspace:GetDescendants()) do
-        if obj:IsA("BasePart") and obj.Name == "StalkerBody" then
-            if not (player.Character and obj:IsDescendantOf(player.Character)) then
-                if (obj.Position - coinPosition).Magnitude <= KILLER_DISTANCE then
-                    return false
+        if obj.Name == "StalkerBody"
+            and obj:IsA("BasePart") then
+
+            if not (char and obj:IsDescendantOf(char)) then
+                local distance =
+                    (obj.Position - coinPos).Magnitude
+
+                if distance <= KILLER_DISTANCE then
+                    return true
                 end
             end
         end
     end
 
-    return true
+    return false
 end
 
-local function getNearestSafeCoin(hrp)
-    local coinsFolder = workspace:FindFirstChild("MapCoins")
+-- Поиск ближайшей безопасной монеты
 
-    if not coinsFolder then
-        return nil
+local function getNearestSafeCoin(hrp)
+    local mapCoins = workspace:FindFirstChild("MapCoins")
+
+    if not mapCoins then
+        return nil, false
+    end
+
+    local coins = mapCoins:GetChildren()
+
+    -- Монет вообще нет
+    if #coins == 0 then
+        return nil, true
     end
 
     local nearestCoin = nil
     local nearestDistance = math.huge
 
-    for _, coin in ipairs(coinsFolder:GetChildren()) do
+    for _, coin in ipairs(coins) do
         local part = getPart(coin)
 
-        if part then
-            local distance = (part.Position - hrp.Position).Magnitude
+        if part and not isKillerNearCoin(coin) then
+            local distance =
+                (hrp.Position - getPosition(coin)).Magnitude
 
-            if distance < nearestDistance and isCoinSafe(part.Position) then
+            if distance < nearestDistance then
                 nearestDistance = distance
-                nearestCoin = part
+                nearestCoin = coin
             end
         end
     end
 
-    return nearestCoin
+    return nearestCoin, false
 end
 
---------------------------------------------------
+--==================================================
 -- HITBOX
---------------------------------------------------
+--==================================================
 
-local function expandHitboxes()
-    local coinsFolder = workspace:FindFirstChild("MapCoins")
-
-    if not coinsFolder then
-        return
+local function expandHitbox(part)
+    if not originalSizes[part] then
+        originalSizes[part] = part.Size
     end
 
-    for _, coin in ipairs(coinsFolder:GetDescendants()) do
-        if coin:IsA("BasePart") then
-            if originalSizes[coin] == nil then
-                originalSizes[coin] = coin.Size
-            end
+    part.Size = Vector3.new(
+        COIN_HITBOX,
+        COIN_HITBOX,
+        COIN_HITBOX
+    )
 
-            coin.Size = Vector3.new(
-                COIN_HITBOX,
-                COIN_HITBOX,
-                COIN_HITBOX
-            )
-        end
-    end
+    part.CanTouch = true
 end
 
 local function restoreHitboxes()
@@ -155,479 +161,152 @@ local function restoreHitboxes()
     table.clear(originalSizes)
 end
 
---------------------------------------------------
+--==================================================
 -- NOCLIP
---------------------------------------------------
+--==================================================
 
 local function setNoclip(state)
-    local character = player.Character
+    local char = player.Character
+    if not char then return end
 
-    if not character then
-        return
-    end
+    for _, p in ipairs(char:GetDescendants()) do
+        if p:IsA("BasePart") then
 
-    for _, part in ipairs(character:GetDescendants()) do
-        if part:IsA("BasePart") then
             if state then
-                if originalCollisions[part] == nil then
-                    originalCollisions[part] = part.CanCollide
+                if originalCollisions[p] == nil then
+                    originalCollisions[p] = p.CanCollide
                 end
 
-                part.CanCollide = false
-            else
-                local original = originalCollisions[part]
+                p.CanCollide = false
 
-                if original ~= nil then
-                    part.CanCollide = original
-                    originalCollisions[part] = nil
+            else
+                if originalCollisions[p] ~= nil then
+                    p.CanCollide = originalCollisions[p]
+                    originalCollisions[p] = nil
                 end
             end
         end
     end
 end
 
---------------------------------------------------
--- COLLECT COIN
---------------------------------------------------
+--==================================================
+-- FARM LOOP
+--==================================================
 
-local function collectCoin(hrp, coin)
-    if not coin or not coin.Parent then
+RunService.Heartbeat:Connect(function()
+
+    if not enabled then return end
+
+    -- Не работаем, если сам сталкер
+
+    if isSelfStalker() then
         return
     end
+
+    local char = player.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+
+    if not hrp then return end
+
+    -- Ищем ближайшую безопасную монету
+
+    local coin, noCoins = getNearestSafeCoin(hrp)
+
+    -- Если монет больше нет, идём в безопасную локацию
+
+    if noCoins then
+
+        if (hrp.Position - SAFE_POSITION).Magnitude > 3 then
+            hrp.CFrame = CFrame.new(SAFE_POSITION)
+
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+        end
+
+        return
+    end
+
+    -- Если все монеты опасны, остаёмся на месте
+
+    if not coin then
+        return
+    end
+
+    local part = getPart(coin)
+    if not part then return end
+
+    -- Расширяем хитбокс
+
+    expandHitbox(part)
+
+    -- Телепорт к монете
+
+    hrp.CFrame = CFrame.new(
+        getPosition(coin) - Vector3.new(0, DEPTH, 0)
+    )
+
+    hrp.AssemblyLinearVelocity = Vector3.zero
+    hrp.AssemblyAngularVelocity = Vector3.zero
+
+    -- Сбор монеты
 
     if firetouchinterest then
-        firetouchinterest(hrp, coin, 0)
-        task.wait()
-        firetouchinterest(hrp, coin, 1)
-    end
-end
-
---------------------------------------------------
--- DISTANCE MURDER HELPERS
---------------------------------------------------
-
-local function getKillers()
-    local killers = {}
-    local foundCharacters = {}
-
-    for _, obj in ipairs(workspace:GetDescendants()) do
-        if obj:IsA("BasePart") and obj.Name == "StalkerBody" then
-            if not (player.Character and obj:IsDescendantOf(player.Character)) then
-                local character = obj:FindFirstAncestorOfClass("Model")
-
-                if character and not foundCharacters[character] then
-                    foundCharacters[character] = true
-
-                    local root =
-                        character:FindFirstChild("HumanoidRootPart")
-                        or obj
-
-                    table.insert(killers, root)
-                end
-            end
-        end
+        firetouchinterest(hrp, part, 0)
+        firetouchinterest(hrp, part, 1)
     end
 
-    return killers
-end
-
-local function stopFarmTween()
-    if farmTween then
-        farmTween:Cancel()
-        farmTween = nil
-    end
-end
-
-local function stopDistanceTween()
-    if distanceTween then
-        distanceTween:Cancel()
-        distanceTween = nil
-    end
-end
-
-local function moveAwayFromKillers(hrp, killers)
-    if #killers == 0 then
-        return
-    end
-
-    local center = Vector3.zero
-    local averageY = 0
-    local validCount = 0
-
-    for _, killer in ipairs(killers) do
-        if killer and killer.Parent then
-            center += killer.Position
-            averageY += killer.Position.Y
-            validCount += 1
-        end
-    end
-
-    if validCount == 0 then
-        return
-    end
-
-    center = center / validCount
-    averageY = averageY / validCount
-
-    local direction = Vector3.new(
-        hrp.Position.X - center.X,
-        0,
-        hrp.Position.Z - center.Z
-    )
-
-    if direction.Magnitude < 0.01 then
-        direction = Vector3.new(1, 0, 0)
-    end
-
-    direction = direction.Unit
-
-    local targetPosition = center + direction * safeDistance
-
-    targetPosition = Vector3.new(
-        targetPosition.X,
-        averageY,
-        targetPosition.Z
-    )
-
-    local distance = (hrp.Position - targetPosition).Magnitude
-
-    if distance < 1 then
-        return
-    end
-
-    stopDistanceTween()
-
-    local duration = math.max(
-        distance / math.max(teleportSpeed, 1),
-        0.1
-    )
-
-    distanceTween = TweenService:Create(
-        hrp,
-        TweenInfo.new(
-            duration,
-            Enum.EasingStyle.Linear
-        ),
-        {
-            CFrame = CFrame.new(targetPosition)
-        }
-    )
-
-    distanceTween:Play()
-end
-
---------------------------------------------------
--- FARM LOOP
---------------------------------------------------
-
-task.spawn(function()
-    while true do
-        if enabled and not distanceActive then
-            local character = player.Character
-
-            if character and not isPlayerStalker() then
-                local hrp = character:FindFirstChild("HumanoidRootPart")
-
-                if hrp then
-                    expandHitboxes()
-                    setNoclip(true)
-
-                    local coin = getNearestSafeCoin(hrp)
-
-                    if coin and coin.Parent and not distanceActive then
-                        stopFarmTween()
-
-                        local targetCFrame =
-                            coin.CFrame + Vector3.new(0, DEPTH, 0)
-
-                        local distance =
-                            (hrp.Position - targetCFrame.Position).Magnitude
-
-                        local duration = math.max(
-                            distance / math.max(teleportSpeed, 1),
-                            0.05
-                        )
-
-                        farmTween = TweenService:Create(
-                            hrp,
-                            TweenInfo.new(
-                                duration,
-                                Enum.EasingStyle.Linear
-                            ),
-                            {
-                                CFrame = targetCFrame
-                            }
-                        )
-
-                        farmTween:Play()
-
-                        local result = farmTween.Completed:Wait()
-                        farmTween = nil
-
-                        if result == Enum.PlaybackState.Completed
-                            and enabled
-                            and not distanceActive
-                            and coin.Parent then
-
-                            collectCoin(hrp, coin)
-                        end
-                    end
-                end
-            elseif character and isPlayerStalker() then
-                stopFarmTween()
-                restoreHitboxes()
-                setNoclip(false)
-            end
-        end
-
-        task.wait(0.05)
-    end
 end)
 
---------------------------------------------------
--- DISTANCE MURDER LOOP
---------------------------------------------------
+--==================================================
+-- NOCLIP LOOP
+--==================================================
 
-task.spawn(function()
-    while true do
-        if distanceMurderEnabled then
-            local character = player.Character
-            local hrp = character
-                and character:FindFirstChild("HumanoidRootPart")
+RunService.Stepped:Connect(function()
 
-            if hrp and not isPlayerStalker() then
-                local killers = getKillers()
-                local shouldEscape = false
-
-                for _, killer in ipairs(killers) do
-                    if killer and killer.Parent then
-                        local distance = (
-                            Vector3.new(hrp.Position.X, 0, hrp.Position.Z) -
-                            Vector3.new(killer.Position.X, 0, killer.Position.Z)
-                        ).Magnitude
-
-                        if distance <= safeDistance + 10 then
-                            shouldEscape = true
-                            break
-                        end
-                    end
-                end
-
-                if shouldEscape then
-                    distanceActive = true
-                    stopFarmTween()
-
-                    moveAwayFromKillers(hrp, killers)
-                else
-                    distanceActive = false
-                    stopDistanceTween()
-                end
-            else
-                distanceActive = false
-                stopDistanceTween()
-            end
-        else
-            distanceActive = false
-            stopDistanceTween()
-        end
-
-        task.wait(0.2)
+    if not enabled or isSelfStalker() then
+        setNoclip(false)
+        return
     end
+
+    setNoclip(true)
+
 end)
 
---------------------------------------------------
--- AUTOMATION UI
---------------------------------------------------
+--==================================================
+-- FARM TOGGLE
+--==================================================
 
 AutomationTab:CreateToggle({
     Name = "Farm",
     CurrentValue = false,
     Flag = "FarmToggle",
+
     Callback = function(Value)
+
         enabled = Value
 
         if not enabled then
-            stopFarmTween()
             restoreHitboxes()
             setNoclip(false)
         end
+
     end
 })
 
-AutomationTab:CreateSlider({
-    Name = "Teleport Speed",
-    Range = {10, 500},
-    Increment = 10,
-    Suffix = " studs/s",
-    CurrentValue = 100,
-    Flag = "TeleportSpeed",
-    Callback = function(Value)
-        teleportSpeed = Value
-    end
-})
-
---------------------------------------------------
--- VISUAL / ESP
---------------------------------------------------
-
-local function removeESP(target)
-    local character = target.Character
-
-    if not character then
-        return
-    end
-
-    local highlight = character:FindFirstChild(ESP_NAME)
-
-    if highlight then
-        highlight:Destroy()
-    end
-end
-
-local function createESP(target, color)
-    local character = target.Character
-
-    if not character then
-        return
-    end
-
-    local highlight = character:FindFirstChild(ESP_NAME)
-
-    if not highlight then
-        highlight = Instance.new("Highlight")
-        highlight.Name = ESP_NAME
-        highlight.Adornee = character
-        highlight.Parent = character
-    end
-
-    highlight.FillColor = color
-    highlight.OutlineColor = color
-    highlight.FillTransparency = 0.5
-    highlight.OutlineTransparency = 0
-    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-end
-
-local function updateESP()
-    for _, target in ipairs(Players:GetPlayers()) do
-        if target ~= player then
-            local character = target.Character
-
-            if not espEnabled or not character then
-                removeESP(target)
-                continue
-            end
-
-            local isMurder =
-                character:FindFirstChild("StalkerBody", true) ~= nil
-
-            if isMurder and espMurder then
-                createESP(target, Color3.fromRGB(255, 0, 0))
-
-            elseif not isMurder and espSurvivor then
-                createESP(target, Color3.fromRGB(0, 255, 0))
-
-            else
-                removeESP(target)
-            end
-        end
-    end
-end
-
---------------------------------------------------
--- VISUAL UI
---------------------------------------------------
-
-VisualTab:CreateToggle({
-    Name = "ESP",
-    CurrentValue = false,
-    Flag = "ESP_Toggle",
-    Callback = function(Value)
-        espEnabled = Value
-        updateESP()
-    end
-})
-
-VisualTab:CreateToggle({
-    Name = "Murder",
-    CurrentValue = true,
-    Flag = "ESP_Murder",
-    Callback = function(Value)
-        espMurder = Value
-        updateESP()
-    end
-})
-
-VisualTab:CreateToggle({
-    Name = "Survivor",
-    CurrentValue = true,
-    Flag = "ESP_Survivor",
-    Callback = function(Value)
-        espSurvivor = Value
-        updateESP()
-    end
-})
-
-VisualTab:CreateToggle({
-    Name = "Distance Murder",
-    CurrentValue = false,
-    Flag = "DistanceMurder",
-    Callback = function(Value)
-        distanceMurderEnabled = Value
-
-        if not Value then
-            distanceActive = false
-            stopDistanceTween()
-        end
-    end
-})
-
-VisualTab:CreateSlider({
-    Name = "Safe Distance",
-    Range = {10, 150},
-    Increment = 5,
-    Suffix = " studs",
-    CurrentValue = 35,
-    Flag = "SafeDistance",
-    Callback = function(Value)
-        safeDistance = Value
-    end
-})
-
---------------------------------------------------
--- ESP UPDATE
---------------------------------------------------
-
-task.spawn(function()
-    while true do
-        if espEnabled then
-            updateESP()
-        end
-
-        task.wait(0.25)
-    end
-end)
-
-Players.PlayerRemoving:Connect(function(target)
-    removeESP(target)
-end)
-
---------------------------------------------------
--- CHARACTER CLEANUP
---------------------------------------------------
+--==================================================
+-- CHARACTER RESPAWN
+--==================================================
 
 player.CharacterAdded:Connect(function()
-    stopFarmTween()
-    stopDistanceTween()
-
     table.clear(originalCollisions)
 end)
 
---------------------------------------------------
+--==================================================
 -- NOTIFICATION
---------------------------------------------------
+--==================================================
 
 Rayfield:Notify({
     Title = "Automation",
-    Content = "Farm, ESP and Distance Murder Loaded!",
+    Content = "Farm System Loaded!",
     Duration = 4
 })
