@@ -1,22 +1,26 @@
-
 --==================================================
--- RAYFIELD
+-- STALKER AUTOMATION (WindUI)
 --==================================================
+-- Farm: телепорт под ближайшую безопасную монету, переход на следующую по таймеру,
+-- уход на безопасную точку, если рядом сталкеры.
+-- Если библиотека не загрузилась, замени LIB_URL.
 
-local Rayfield = loadstring(game:HttpGet(
-    'https://sirius.menu/rayfield'
-))()
+local LIB_URL = "https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"
 
-local Window = Rayfield:CreateWindow({
-    Name = "Stalker Automation",
-    LoadingTitle = "Automation",
-    LoadingSubtitle = "Farm System",
-    ConfigurationSaving = {
-        Enabled = false
-    }
-})
+-- повторный запуск: выгружаем старую копию
+local env = (getgenv and getgenv()) or _G
+if env.StalkerAutomationUnload then
+    pcall(env.StalkerAutomationUnload)
+end
 
-local AutomationTab = Window:CreateTab("Automation", 4483362458)
+local okLib, WindUI = pcall(function()
+    return loadstring(game:HttpGet(LIB_URL))()
+end)
+
+if not okLib or not WindUI then
+    warn("[Stalker Automation] WindUI не загрузился, проверь LIB_URL:", WindUI)
+    return
+end
 
 --==================================================
 -- SERVICES
@@ -28,28 +32,64 @@ local RunService = game:GetService("RunService")
 local player = Players.LocalPlayer
 
 --==================================================
--- SETTINGS
+-- SETTINGS (меняются в интерфейсе)
 --==================================================
 
-local DEPTH = 6
-local COIN_HITBOX = 5
-local KILLER_DISTANCE = 25
+local cfg = {
+    interval = 3,        -- сек на одной монете до перехода на следующую
+    useTimer = true,     -- переходить по таймеру
+    danger = 25,         -- радиус опасности вокруг монеты (studs)
+    hitbox = 14,         -- размер хитбокса монеты (куб)
+    depth = 6,           -- глубина под монетой
+    fleeToSafe = true,   -- уходить на безопасную точку, если все монеты опасны
+}
 
 local SAFE_POSITION = Vector3.new(268, 11, -34)
 
+--==================================================
+-- STATE
+--==================================================
+
+local alive = true
 local enabled = false
+local selfStalker = false
+
+local mode = "idle"      -- "coin" | "safe" | "idle"
+local currentCoin = nil
+local currentPart = nil
+local switchAt = 0
+local homeCFrame = nil   -- где стоял до включения фарма
+local holdCFrame = nil   -- точка удержания в режиме idle
+local lastTouch = 0
+
+local visited = setmetatable({}, { __mode = "k" })
 local originalSizes = {}
 local originalCollisions = {}
+local charParts = {}
+local stalkerParts = {}
+local killerPositions = {}
+local connections = {}
+local charConn = nil
+
+local function connect(signal, fn)
+    local c = signal:Connect(fn)
+    table.insert(connections, c)
+    return c
+end
 
 --==================================================
--- FUNCTIONS
+-- HELPERS
 --==================================================
+
+local function getHRP()
+    local char = player.Character
+    return char and char:FindFirstChild("HumanoidRootPart")
+end
 
 local function getPart(obj)
     if obj:IsA("BasePart") then
         return obj
     end
-
     return obj:FindFirstChildWhichIsA("BasePart", true)
 end
 
@@ -57,80 +97,81 @@ local function getPosition(obj)
     if obj:IsA("Model") then
         return obj:GetPivot().Position
     end
-
-    return obj.Position
-end
-
--- Проверка собственной роли
-
-local function isSelfStalker()
-    local char = player.Character
-
-    if not char then
-        return false
+    if obj:IsA("BasePart") then
+        return obj.Position
     end
-
-    return char:FindFirstChild("StalkerBody", true) ~= nil
+    local p = getPart(obj)
+    return p and p.Position or Vector3.zero
 end
 
--- Проверка убийцы возле монеты
+local function stopMotion(hrp)
+    hrp.AssemblyLinearVelocity = Vector3.zero
+    hrp.AssemblyAngularVelocity = Vector3.zero
+end
 
-local function isKillerNearCoin(coin)
-    local coinPos = getPosition(coin)
-    local char = player.Character
+--==================================================
+-- STALKERS (без перебора workspace каждый кадр)
+--==================================================
 
-    for _, obj in ipairs(workspace:GetDescendants()) do
-        if obj.Name == "StalkerBody"
-            and obj:IsA("BasePart") then
+local function trackStalker(obj)
+    if obj.Name == "StalkerBody" and obj:IsA("BasePart") then
+        stalkerParts[obj] = true
+    end
+end
 
-            if not (char and obj:IsDescendantOf(char)) then
-                local distance =
-                    (obj.Position - coinPos).Magnitude
+local function rescanStalkers()
+    for _, d in ipairs(workspace:GetDescendants()) do
+        trackStalker(d)
+    end
+end
 
-                if distance <= KILLER_DISTANCE then
-                    return true
+rescanStalkers()
+connect(workspace.DescendantAdded, trackStalker)
+connect(workspace.DescendantRemoving, function(obj)
+    stalkerParts[obj] = nil
+end)
+
+-- обновление позиций сталкеров 10 раз в секунду
+task.spawn(function()
+    local lastRescan = os.clock()
+
+    while alive do
+        local char = player.Character
+        local isSelf = false
+
+        table.clear(killerPositions)
+
+        for part in pairs(stalkerParts) do
+            if part.Parent then
+                if char and part:IsDescendantOf(char) then
+                    isSelf = true
+                else
+                    table.insert(killerPositions, part.Position)
                 end
+            else
+                stalkerParts[part] = nil
             end
         end
-    end
 
+        selfStalker = isSelf
+
+        -- редкая полная проверка на случай переименованных объектов
+        if os.clock() - lastRescan > 3 then
+            lastRescan = os.clock()
+            rescanStalkers()
+        end
+
+        task.wait(0.1)
+    end
+end)
+
+local function isDangerous(pos)
+    for i = 1, #killerPositions do
+        if (killerPositions[i] - pos).Magnitude <= cfg.danger then
+            return true
+        end
+    end
     return false
-end
-
--- Поиск ближайшей безопасной монеты
-
-local function getNearestSafeCoin(hrp)
-    local mapCoins = workspace:FindFirstChild("MapCoins")
-
-    if not mapCoins then
-        return nil, false
-    end
-
-    local coins = mapCoins:GetChildren()
-
-    -- Монет вообще нет
-    if #coins == 0 then
-        return nil, true
-    end
-
-    local nearestCoin = nil
-    local nearestDistance = math.huge
-
-    for _, coin in ipairs(coins) do
-        local part = getPart(coin)
-
-        if part and not isKillerNearCoin(coin) then
-            local distance =
-                (hrp.Position - getPosition(coin)).Magnitude
-
-            if distance < nearestDistance then
-                nearestDistance = distance
-                nearestCoin = coin
-            end
-        end
-    end
-
-    return nearestCoin, false
 end
 
 --==================================================
@@ -138,16 +179,13 @@ end
 --==================================================
 
 local function expandHitbox(part)
+    if not part or not part.Parent then return end
+
     if not originalSizes[part] then
         originalSizes[part] = part.Size
     end
 
-    part.Size = Vector3.new(
-        COIN_HITBOX,
-        COIN_HITBOX,
-        COIN_HITBOX
-    )
-
+    part.Size = Vector3.new(cfg.hitbox, cfg.hitbox, cfg.hitbox)
     part.CanTouch = true
 end
 
@@ -157,156 +195,414 @@ local function restoreHitboxes()
             part.Size = size
         end
     end
-
     table.clear(originalSizes)
 end
 
 --==================================================
--- NOCLIP
+-- NOCLIP (по кэшированному списку частей)
 --==================================================
 
-local function setNoclip(state)
-    local char = player.Character
-    if not char then return end
-
-    for _, p in ipairs(char:GetDescendants()) do
-        if p:IsA("BasePart") then
-
-            if state then
-                if originalCollisions[p] == nil then
-                    originalCollisions[p] = p.CanCollide
-                end
-
-                p.CanCollide = false
-
-            else
-                if originalCollisions[p] ~= nil then
-                    p.CanCollide = originalCollisions[p]
-                    originalCollisions[p] = nil
-                end
+local function applyNoclip()
+    for _, p in ipairs(charParts) do
+        if p.Parent then
+            if originalCollisions[p] == nil then
+                originalCollisions[p] = p.CanCollide
             end
+            p.CanCollide = false
         end
     end
 end
 
---==================================================
--- FARM LOOP
---==================================================
+local function restoreCollisions()
+    for p, c in pairs(originalCollisions) do
+        if p.Parent then
+            p.CanCollide = c
+        end
+    end
+    table.clear(originalCollisions)
+end
 
-RunService.Heartbeat:Connect(function()
+local function onCharacter(char)
+    table.clear(charParts)
+    table.clear(originalCollisions)
 
-    if not enabled then return end
-
-    -- Не работаем, если сам сталкер
-
-    if isSelfStalker() then
-        return
+    for _, p in ipairs(char:GetDescendants()) do
+        if p:IsA("BasePart") then
+            table.insert(charParts, p)
+        end
     end
 
-    local char = player.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if charConn then
+        charConn:Disconnect()
+    end
 
-    if not hrp then return end
+    charConn = char.DescendantAdded:Connect(function(d)
+        if d:IsA("BasePart") then
+            table.insert(charParts, d)
+        end
+    end)
 
-    -- Ищем ближайшую безопасную монету
+    currentCoin, currentPart = nil, nil
+    mode = "idle"
+    homeCFrame = nil
+    holdCFrame = nil
+end
 
-    local coin, noCoins = getNearestSafeCoin(hrp)
+if player.Character then
+    onCharacter(player.Character)
+end
+connect(player.CharacterAdded, onCharacter)
 
-    -- Если монет больше нет, идём в безопасную локацию
+--==================================================
+-- COIN SELECTION
+--==================================================
 
-    if noCoins then
+-- ближайшая безопасная монета, которую ещё не посещали
+local function pickCoin(fromPos, current)
+    local mapCoins = workspace:FindFirstChild("MapCoins")
 
-        if (hrp.Position - SAFE_POSITION).Magnitude > 3 then
-            hrp.CFrame = CFrame.new(SAFE_POSITION)
+    if not mapCoins then
+        return nil, false
+    end
 
-            hrp.AssemblyLinearVelocity = Vector3.zero
-            hrp.AssemblyAngularVelocity = Vector3.zero
+    local coins = mapCoins:GetChildren()
+
+    if #coins == 0 then
+        return nil, true -- монет нет вообще
+    end
+
+    local function search(skipVisited)
+        local best, bestDist = nil, nil
+
+        for _, coin in ipairs(coins) do
+            if not (skipVisited and visited[coin]) then
+                local part = getPart(coin)
+
+                if part then
+                    local pos = getPosition(coin)
+
+                    if not isDangerous(pos) then
+                        local d = (fromPos - pos).Magnitude
+
+                        if not bestDist or d < bestDist then
+                            best, bestDist = coin, d
+                        end
+                    end
+                end
+            end
         end
 
-        return
+        return best
     end
 
-    -- Если все монеты опасны, остаёмся на месте
+    local coin = search(true)
 
     if not coin then
-        return
+        -- обошли все, начинаем новый круг
+        table.clear(visited)
+        if current then
+            visited[current] = true
+        end
+        coin = search(true) or search(false)
     end
 
-    local part = getPart(coin)
-    if not part then return end
+    return coin, false
+end
 
-    -- Расширяем хитбокс
+local function decide()
+    local hrp = getHRP()
+    if not hrp then return end
 
-    expandHitbox(part)
+    local needNew = false
 
-    -- Телепорт к монете
-
-    hrp.CFrame = CFrame.new(
-        getPosition(coin) - Vector3.new(0, DEPTH, 0)
-    )
-
-    hrp.AssemblyLinearVelocity = Vector3.zero
-    hrp.AssemblyAngularVelocity = Vector3.zero
-
-    -- Сбор монеты
-
-    if firetouchinterest then
-        firetouchinterest(hrp, part, 0)
-        firetouchinterest(hrp, part, 1)
+    if mode ~= "coin" or not currentCoin or not currentCoin.Parent then
+        needNew = true
+    elseif isDangerous(getPosition(currentCoin)) then
+        needNew = true
+    elseif cfg.useTimer and os.clock() >= switchAt then
+        visited[currentCoin] = true
+        needNew = true
     end
 
-end)
+    if not needNew then return end
 
---==================================================
--- NOCLIP LOOP
---==================================================
+    local prevMode = mode
+    local prevCoin = currentCoin
 
-RunService.Stepped:Connect(function()
+    restoreHitboxes()
+    currentCoin, currentPart = nil, nil
 
-    if not enabled or isSelfStalker() then
-        setNoclip(false)
-        return
+    if prevMode ~= "coin" and not homeCFrame then
+        homeCFrame = hrp.CFrame
     end
 
-    setNoclip(true)
+    local coin, noCoins = pickCoin(hrp.Position, prevCoin)
 
-end)
+    if coin then
+        currentCoin = coin
+        currentPart = getPart(coin)
+        expandHitbox(currentPart)
+        switchAt = os.clock() + cfg.interval
+        mode = "coin"
+    elseif noCoins or cfg.fleeToSafe then
+        mode = "safe"
+    else
+        mode = "idle"
+        if prevMode ~= "idle" then
+            holdCFrame = hrp.CFrame
+        end
+    end
+end
 
---==================================================
--- FARM TOGGLE
---==================================================
-
-AutomationTab:CreateToggle({
-    Name = "Farm",
-    CurrentValue = false,
-    Flag = "FarmToggle",
-
-    Callback = function(Value)
-
-        enabled = Value
-
-        if not enabled then
-            restoreHitboxes()
-            setNoclip(false)
+task.spawn(function()
+    while alive do
+        if enabled then
+            if selfStalker then
+                -- мы сами сталкер: фарм не работает
+                restoreCollisions()
+                restoreHitboxes()
+                currentCoin, currentPart = nil, nil
+                mode = "idle"
+                holdCFrame = nil
+            else
+                local ok, err = pcall(decide)
+                if not ok then
+                    warn("[Stalker Automation]", err)
+                end
+            end
         end
 
+        task.wait(0.1)
     end
-})
-
---==================================================
--- CHARACTER RESPAWN
---==================================================
-
-player.CharacterAdded:Connect(function()
-    table.clear(originalCollisions)
 end)
 
 --==================================================
--- NOTIFICATION
+-- MOVEMENT
 --==================================================
 
-Rayfield:Notify({
+connect(RunService.Heartbeat, function()
+    if not enabled or selfStalker then return end
+
+    local hrp = getHRP()
+    if not hrp then return end
+
+    if mode == "coin" and currentCoin and currentCoin.Parent and currentPart then
+        hrp.CFrame = CFrame.new(getPosition(currentCoin) - Vector3.new(0, cfg.depth, 0))
+        stopMotion(hrp)
+
+        if firetouchinterest and os.clock() - lastTouch >= 0.1 then
+            lastTouch = os.clock()
+            firetouchinterest(hrp, currentPart, 0)
+            firetouchinterest(hrp, currentPart, 1)
+        end
+
+    elseif mode == "safe" then
+        if (hrp.Position - SAFE_POSITION).Magnitude > 3 then
+            hrp.CFrame = CFrame.new(SAFE_POSITION)
+            stopMotion(hrp)
+        else
+            restoreCollisions() -- на месте: возвращаем обычные коллизии
+        end
+
+    elseif mode == "idle" and holdCFrame then
+        hrp.CFrame = holdCFrame
+        stopMotion(hrp)
+    end
+end)
+
+connect(RunService.Stepped, function()
+    if enabled and not selfStalker and mode ~= "safe" then
+        applyNoclip()
+    end
+end)
+
+--==================================================
+-- ENABLE / DISABLE / UNLOAD
+--==================================================
+
+local function setEnabled(value)
+    if value == enabled then return end
+    enabled = value
+
+    if value then
+        table.clear(visited)
+        return
+    end
+
+    local hrp = getHRP()
+    local wasHidden = (mode == "coin" or mode == "idle")
+
+    restoreHitboxes()
+    currentCoin, currentPart = nil, nil
+
+    -- возвращаем с подземной позиции на место, откуда начали
+    if hrp and homeCFrame and wasHidden then
+        hrp.CFrame = homeCFrame
+        stopMotion(hrp)
+    end
+
+    restoreCollisions()
+    mode = "idle"
+    homeCFrame = nil
+    holdCFrame = nil
+end
+
+--==================================================
+-- UI
+--==================================================
+
+local Window = WindUI:CreateWindow({
+    Title = "Stalker Automation",
+    Icon = "star",
+    Theme = "Dark",
+    Folder = "StalkerAutomation",
+})
+
+if not Window then
+    warn("[Stalker Automation] окно не создано (возможно, WindUI уже открыт)")
+    return
+end
+
+local function unload()
+    if not alive then return end
+    alive = false
+
+    setEnabled(false)
+    restoreHitboxes()
+    restoreCollisions()
+
+    for _, c in ipairs(connections) do
+        pcall(function() c:Disconnect() end)
+    end
+
+    if charConn then
+        pcall(function() charConn:Disconnect() end)
+    end
+
+    pcall(function() Window:Destroy() end)
+
+    env.StalkerAutomationUnload = nil
+end
+
+env.StalkerAutomationUnload = unload
+
+local Tab = Window:Tab({
     Title = "Automation",
-    Content = "Farm System Loaded!",
-    Duration = 4
+    Icon = "home",
+})
+
+Tab:Toggle({
+    Title = "Farm",
+    Desc = "Телепорт под ближайшую безопасную монету",
+    Value = false,
+    Callback = function(state)
+        setEnabled(state)
+    end,
+})
+
+Tab:Toggle({
+    Title = "Переход по таймеру",
+    Desc = "Если выключено, сидим на монете, пока она не пропадёт",
+    Value = cfg.useTimer,
+    Callback = function(state)
+        cfg.useTimer = state
+    end,
+})
+
+Tab:Slider({
+    Title = "Интервал, сек",
+    Step = 1,
+    Value = { Min = 1, Max = 15, Default = cfg.interval },
+    Callback = function(value)
+        cfg.interval = tonumber(value) or cfg.interval
+        if mode == "coin" then
+            switchAt = math.min(switchAt, os.clock() + cfg.interval)
+        end
+    end,
+})
+
+Tab:Space()
+
+Tab:Slider({
+    Title = "Радиус опасности (studs)",
+    Step = 1,
+    Value = { Min = 10, Max = 100, Default = cfg.danger },
+    Callback = function(value)
+        cfg.danger = tonumber(value) or cfg.danger
+    end,
+})
+
+Tab:Slider({
+    Title = "Размер хитбокса монеты",
+    Step = 1,
+    Value = { Min = 5, Max = 60, Default = cfg.hitbox },
+    Callback = function(value)
+        cfg.hitbox = tonumber(value) or cfg.hitbox
+        if currentPart then
+            expandHitbox(currentPart)
+        end
+    end,
+})
+
+Tab:Slider({
+    Title = "Глубина под монетой",
+    Step = 1,
+    Value = { Min = 2, Max = 15, Default = cfg.depth },
+    Callback = function(value)
+        cfg.depth = tonumber(value) or cfg.depth
+    end,
+})
+
+Tab:Space()
+
+Tab:Toggle({
+    Title = "Уходить на безопасную точку",
+    Desc = "Когда все монеты рядом со сталкерами или монет нет",
+    Value = cfg.fleeToSafe,
+    Callback = function(state)
+        cfg.fleeToSafe = state
+    end,
+})
+
+Tab:Button({
+    Title = "Запомнить мою позицию как безопасную",
+    Desc = "Нажимай при выключенном Farm, стоя на безопасном месте",
+    Icon = "play",
+    Callback = function()
+        local hrp = getHRP()
+
+        if enabled and mode ~= "safe" then
+            WindUI:Notify({
+                Title = "Безопасная точка",
+                Content = "Сначала выключи Farm и встань на безопасное место",
+                Duration = 4,
+            })
+            return
+        end
+
+        if hrp then
+            SAFE_POSITION = hrp.Position
+            WindUI:Notify({
+                Title = "Безопасная точка",
+                Content = string.format(
+                    "Сохранено: %.0f, %.0f, %.0f",
+                    SAFE_POSITION.X, SAFE_POSITION.Y, SAFE_POSITION.Z
+                ),
+                Duration = 4,
+            })
+        end
+    end,
+})
+
+Tab:Button({
+    Title = "Выгрузить скрипт",
+    Desc = "Выключает фарм, возвращает хитбоксы и закрывает окно",
+    Icon = "play",
+    Callback = unload,
+})
+
+WindUI:Notify({
+    Title = "Stalker Automation",
+    Content = "Хаб загружен",
+    Duration = 4,
 })
