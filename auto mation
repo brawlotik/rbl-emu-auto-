@@ -571,11 +571,39 @@ end
 
 env.StalkerAutomationUnload = unload
 
+--==================================================
+-- AUTOMATION TAB
+--==================================================
+
+-- значения по умолчанию (для кнопки сброса)
+local DEFAULTS = {
+    useTimer = cfg.useTimer,
+    interval = cfg.interval,
+    danger = cfg.danger,
+    hitbox = cfg.hitbox,
+    depth = cfg.depth,
+    fleeToSafe = cfg.fleeToSafe,
+}
+local DEFAULT_SAFE_POSITION = SAFE_POSITION
+
+local UI = {} -- ссылки на элементы, чтобы сброс и загрузка конфига обновляли интерфейс
+
+local function notify(title, content, duration)
+    pcall(function()
+        WindUI:Notify({
+            Title = title,
+            Content = content,
+            Duration = duration or 4,
+        })
+    end)
+end
+
 local Tab = Window:Tab({
     Title = "Automation",
     Icon = "home",
 })
 
+-- Farm не сохраняется в конфиг: загрузка конфига не должна сама включать фарм
 Tab:Toggle({
     Title = "Farm",
     Desc = "Телепорт под ближайшую безопасную монету",
@@ -585,17 +613,19 @@ Tab:Toggle({
     end,
 })
 
-Tab:Toggle({
+UI.useTimer = Tab:Toggle({
     Title = "Переход по таймеру",
     Desc = "Если выключено, сидим на монете, пока она не пропадёт",
+    Flag = "useTimer",
     Value = cfg.useTimer,
     Callback = function(state)
         cfg.useTimer = state
     end,
 })
 
-Tab:Slider({
+UI.interval = Tab:Slider({
     Title = "Интервал, сек",
+    Flag = "interval",
     Step = 1,
     Value = { Min = 1, Max = 15, Default = cfg.interval },
     Callback = function(value)
@@ -608,8 +638,9 @@ Tab:Slider({
 
 Tab:Space()
 
-Tab:Slider({
+UI.danger = Tab:Slider({
     Title = "Радиус опасности (studs)",
+    Flag = "danger",
     Step = 1,
     Value = { Min = 10, Max = 100, Default = cfg.danger },
     Callback = function(value)
@@ -617,8 +648,9 @@ Tab:Slider({
     end,
 })
 
-Tab:Slider({
+UI.hitbox = Tab:Slider({
     Title = "Размер хитбокса монеты",
+    Flag = "hitbox",
     Step = 1,
     Value = { Min = 5, Max = 60, Default = cfg.hitbox },
     Callback = function(value)
@@ -629,8 +661,9 @@ Tab:Slider({
     end,
 })
 
-Tab:Slider({
+UI.depth = Tab:Slider({
     Title = "Глубина под монетой",
+    Flag = "depth",
     Step = 1,
     Value = { Min = 2, Max = 15, Default = cfg.depth },
     Callback = function(value)
@@ -640,9 +673,10 @@ Tab:Slider({
 
 Tab:Space()
 
-Tab:Toggle({
+UI.fleeToSafe = Tab:Toggle({
     Title = "Уходить на безопасную точку",
     Desc = "Когда все монеты рядом со сталкерами или монет нет",
+    Flag = "fleeToSafe",
     Value = cfg.fleeToSafe,
     Callback = function(state)
         cfg.fleeToSafe = state
@@ -657,24 +691,19 @@ Tab:Button({
         local hrp = getHRP()
 
         if enabled and mode ~= "safe" then
-            WindUI:Notify({
-                Title = "Безопасная точка",
-                Content = "Сначала выключи Farm и встань на безопасное место",
-                Duration = 4,
-            })
+            notify("Безопасная точка", "Сначала выключи Farm и встань на безопасное место")
             return
         end
 
         if hrp then
             SAFE_POSITION = hrp.Position
-            WindUI:Notify({
-                Title = "Безопасная точка",
-                Content = string.format(
+            notify(
+                "Безопасная точка",
+                string.format(
                     "Сохранено: %.0f, %.0f, %.0f",
                     SAFE_POSITION.X, SAFE_POSITION.Y, SAFE_POSITION.Z
-                ),
-                Duration = 4,
-            })
+                )
+            )
         end
     end,
 })
@@ -697,23 +726,276 @@ Tab:Button({
     Callback = function()
         local text = diagnose()
         print("[Stalker Automation]", text)
-        WindUI:Notify({
-            Title = "Диагностика",
-            Content = text,
-            Duration = 10,
-        })
+        notify("Диагностика", text, 10)
     end,
 })
 
-Tab:Button({
+--==================================================
+-- CONFIG TAB
+--==================================================
+
+local ConfigTab = Window:Tab({
+    Title = "Config",
+    Icon = "settings",
+})
+
+local ConfigManager = Window.ConfigManager
+
+local selectedConfig = "default"
+local newConfigName = ""
+local configDropdown = nil
+local nameInput = nil
+
+-- имя файла: только латиница, цифры, пробел, _ и -
+local function sanitizeName(text)
+    text = tostring(text or "")
+    text = text:gsub("[^%w_%- ]", "")
+    text = text:gsub("^%s+", ""):gsub("%s+$", "")
+    return text:sub(1, 32)
+end
+
+local function setElement(element, value)
+    if element and element.Set then
+        pcall(function()
+            element:Set(value)
+        end)
+    end
+end
+
+local function listConfigs()
+    local list = {}
+
+    if ConfigManager then
+        local ok, res = pcall(function()
+            return ConfigManager:AllConfigs()
+        end)
+
+        if ok and type(res) == "table" then
+            list = res
+        end
+    end
+
+    if #list == 0 then
+        list = { "default" }
+    end
+
+    table.sort(list)
+    return list
+end
+
+local function refreshDropdown(selectName)
+    if not configDropdown then return end
+
+    pcall(function()
+        configDropdown:Refresh(listConfigs())
+    end)
+
+    if selectName then
+        pcall(function()
+            configDropdown:Select(selectName)
+        end)
+    end
+end
+
+local function getConfig(name)
+    if not ConfigManager then
+        notify("Config", "ConfigManager недоступен: нужен writefile в экзекуторе")
+        return nil
+    end
+
+    local ok, obj = pcall(function()
+        return ConfigManager:Config(name)
+    end)
+
+    if ok and obj then
+        return obj
+    end
+
+    notify("Config", "Не удалось открыть конфиг: " .. tostring(obj))
+    return nil
+end
+
+local function applySafePos(pos)
+    if type(pos) == "table"
+        and type(pos.x) == "number"
+        and type(pos.y) == "number"
+        and type(pos.z) == "number" then
+
+        SAFE_POSITION = Vector3.new(pos.x, pos.y, pos.z)
+    end
+end
+
+local function resetDefaults()
+    cfg.useTimer = DEFAULTS.useTimer
+    cfg.interval = DEFAULTS.interval
+    cfg.danger = DEFAULTS.danger
+    cfg.hitbox = DEFAULTS.hitbox
+    cfg.depth = DEFAULTS.depth
+    cfg.fleeToSafe = DEFAULTS.fleeToSafe
+    SAFE_POSITION = DEFAULT_SAFE_POSITION
+
+    setElement(UI.useTimer, DEFAULTS.useTimer)
+    setElement(UI.interval, DEFAULTS.interval)
+    setElement(UI.danger, DEFAULTS.danger)
+    setElement(UI.hitbox, DEFAULTS.hitbox)
+    setElement(UI.depth, DEFAULTS.depth)
+    setElement(UI.fleeToSafe, DEFAULTS.fleeToSafe)
+
+    if currentPart then
+        expandHitbox(currentPart)
+    end
+end
+
+-- выбор конфига
+local okDropdown, dropdownObj = pcall(function()
+    return ConfigTab:Dropdown({
+        Title = "Выбор конфига",
+        Values = listConfigs(),
+        Callback = function(value)
+            if type(value) == "table" then
+                value = value[1]
+            end
+
+            if type(value) == "string" and value ~= "" then
+                selectedConfig = value
+            end
+        end,
+    })
+end)
+
+if okDropdown then
+    configDropdown = dropdownObj
+else
+    warn("[Stalker Automation] не удалось создать список конфигов:", dropdownObj)
+end
+
+-- имя нового конфига
+local okInput, inputObj = pcall(function()
+    return ConfigTab:Input({
+        Title = "Имя нового конфига",
+        Placeholder = "латиницей, например farm1",
+        Value = "",
+        Callback = function(text)
+            newConfigName = sanitizeName(text)
+        end,
+    })
+end)
+
+if okInput then
+    nameInput = inputObj
+else
+    warn("[Stalker Automation] не удалось создать поле имени:", inputObj)
+end
+
+ConfigTab:Space()
+
+ConfigTab:Button({
+    Title = "Сохранить конфиг",
+    Desc = "В выбранный конфиг или в новый, если введено имя",
+    Icon = "save",
+    Callback = function()
+        local name = (newConfigName ~= "") and newConfigName or selectedConfig
+        local config = getConfig(name)
+        if not config then return end
+
+        local ok, err = pcall(function()
+            config:Set("safePos", {
+                x = SAFE_POSITION.X,
+                y = SAFE_POSITION.Y,
+                z = SAFE_POSITION.Z,
+            })
+            config:Save()
+        end)
+
+        if ok then
+            selectedConfig = name
+            newConfigName = ""
+            setElement(nameInput, "")
+            refreshDropdown(name)
+            notify("Config", "Сохранено: " .. name)
+        else
+            notify("Config", "Не удалось сохранить: " .. tostring(err))
+        end
+    end,
+})
+
+ConfigTab:Button({
+    Title = "Загрузить конфиг",
+    Desc = "Применяет настройки из выбранного конфига",
+    Icon = "folder-open",
+    Callback = function()
+        local config = getConfig(selectedConfig)
+        if not config then return end
+
+        local ok, res, err = pcall(function()
+            return config:Load()
+        end)
+
+        if ok and res then
+            local pos = nil
+
+            pcall(function()
+                pos = config:Get("safePos")
+            end)
+
+            if type(pos) ~= "table" and type(res) == "table" then
+                pos = res.safePos
+            end
+
+            applySafePos(pos)
+            notify("Config", "Загружено: " .. selectedConfig)
+        else
+            notify("Config", "Не удалось загрузить «" .. selectedConfig .. "»: " .. tostring(err or res))
+        end
+    end,
+})
+
+ConfigTab:Button({
+    Title = "Удалить конфиг",
+    Desc = "Удаляет выбранный конфиг",
+    Icon = "trash-2",
+    Callback = function()
+        if not ConfigManager then
+            notify("Config", "ConfigManager недоступен: нужен writefile в экзекуторе")
+            return
+        end
+
+        local name = selectedConfig
+
+        local ok, res, err = pcall(function()
+            return ConfigManager:DeleteConfig(name)
+        end)
+
+        if ok and res then
+            local list = listConfigs()
+            selectedConfig = list[1] or "default"
+            refreshDropdown(selectedConfig)
+            notify("Config", "Удалено: " .. name)
+        else
+            notify("Config", "Не удалось удалить «" .. name .. "»: " .. tostring(err or res))
+        end
+    end,
+})
+
+ConfigTab:Space()
+
+ConfigTab:Button({
+    Title = "Сбросить настройки",
+    Desc = "Возвращает значения по умолчанию (Farm не затрагивается)",
+    Icon = "rotate-ccw",
+    Callback = function()
+        resetDefaults()
+        notify("Config", "Настройки сброшены к значениям по умолчанию")
+    end,
+})
+
+ConfigTab:Space()
+
+ConfigTab:Button({
     Title = "Выгрузить скрипт",
     Desc = "Выключает фарм, возвращает хитбоксы и закрывает окно",
-    Icon = "play",
+    Icon = "power",
     Callback = unload,
 })
 
-WindUI:Notify({
-    Title = "Stalker Automation",
-    Content = "Хаб загружен",
-    Duration = 4,
-})
+notify("Stalker Automation", "Хаб загружен")
