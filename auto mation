@@ -1,10 +1,21 @@
 
---==================================================
--- RAYFIELD
---==================================================
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
 
+local player = Players.LocalPlayer
+
+local DEPTH = 6
+local COIN_HITBOX = 5
+local KILLER_DISTANCE = 35
+
+local enabled = false
+
+local originalSizes = {}
+local originalCollisions = {}
+
+-- Rayfield UI
 local Rayfield = loadstring(game:HttpGet(
-    'https://sirius.menu/rayfield'
+    "https://sirius.menu/rayfield"
 ))()
 
 local Window = Rayfield:CreateWindow({
@@ -18,139 +29,105 @@ local Window = Rayfield:CreateWindow({
 
 local AutomationTab = Window:CreateTab("Automation", 4483362458)
 
---==================================================
--- SERVICES
---==================================================
-
-local Players = game:GetService("Players")
-local RunService = game:GetService("RunService")
-
-local player = Players.LocalPlayer
-
---==================================================
--- SETTINGS
---==================================================
-
-local DEPTH = 6
-local COIN_HITBOX = 5
-local KILLER_DISTANCE = 25
-
-local SAFE_POSITION = Vector3.new(268, 11, -34)
-
-local enabled = false
-local originalSizes = {}
-local originalCollisions = {}
-
---==================================================
--- FUNCTIONS
---==================================================
-
-local function getPart(obj)
-    if obj:IsA("BasePart") then
-        return obj
-    end
-
-    return obj:FindFirstChildWhichIsA("BasePart", true)
-end
-
+-- Получение позиции объекта
 local function getPosition(obj)
-    if obj:IsA("Model") then
+    if obj:IsA("BasePart") then
+        return obj.Position
+    elseif obj:IsA("Model") then
         return obj:GetPivot().Position
     end
 
-    return obj.Position
+    return nil
 end
 
--- Проверка собственной роли
+-- Получение основной детали монеты
+local function getPart(coin)
+    if coin:IsA("BasePart") then
+        return coin
+    end
 
-local function isSelfStalker()
-    local char = player.Character
+    if coin:IsA("Model") then
+        return coin.PrimaryPart
+            or coin:FindFirstChildWhichIsA("BasePart", true)
+    end
 
-    if not char then
+    return nil
+end
+
+-- Проверка: не является ли игрок сталкером
+local function isPlayerStalker()
+    local character = player.Character
+    if not character then
         return false
     end
 
-    return char:FindFirstChild("StalkerBody", true) ~= nil
+    return character:FindFirstChild("StalkerBody", true) ~= nil
 end
 
--- Проверка убийцы возле монеты
-
-local function isKillerNearCoin(coin)
-    local coinPos = getPosition(coin)
-    local char = player.Character
-
+-- Проверка опасности монеты
+local function isCoinSafe(coinPosition)
     for _, obj in ipairs(workspace:GetDescendants()) do
-        if obj.Name == "StalkerBody"
-            and obj:IsA("BasePart") then
-
-            if not (char and obj:IsDescendantOf(char)) then
-                local distance =
-                    (obj.Position - coinPos).Magnitude
-
-                if distance <= KILLER_DISTANCE then
-                    return true
+        if obj:IsA("BasePart") and obj.Name == "StalkerBody" then
+            if not (player.Character and obj:IsDescendantOf(player.Character)) then
+                if (obj.Position - coinPosition).Magnitude <= KILLER_DISTANCE then
+                    return false
                 end
             end
         end
     end
 
-    return false
+    return true
 end
 
 -- Поиск ближайшей безопасной монеты
-
 local function getNearestSafeCoin(hrp)
-    local mapCoins = workspace:FindFirstChild("MapCoins")
-
-    if not mapCoins then
-        return nil, false
-    end
-
-    local coins = mapCoins:GetChildren()
-
-    -- Монет вообще нет
-    if #coins == 0 then
-        return nil, true
+    local coinsFolder = workspace:FindFirstChild("MapCoins")
+    if not coinsFolder then
+        return nil
     end
 
     local nearestCoin = nil
     local nearestDistance = math.huge
 
-    for _, coin in ipairs(coins) do
+    for _, coin in ipairs(coinsFolder:GetChildren()) do
         local part = getPart(coin)
 
-        if part and not isKillerNearCoin(coin) then
-            local distance =
-                (hrp.Position - getPosition(coin)).Magnitude
+        if part then
+            local distance = (part.Position - hrp.Position).Magnitude
 
-            if distance < nearestDistance then
+            if distance < nearestDistance and isCoinSafe(part.Position) then
                 nearestDistance = distance
-                nearestCoin = coin
+                nearestCoin = part
             end
         end
     end
 
-    return nearestCoin, false
+    return nearestCoin
 end
 
---==================================================
--- HITBOX
---==================================================
-
-local function expandHitbox(part)
-    if not originalSizes[part] then
-        originalSizes[part] = part.Size
+-- Расширение хитбоксов монет
+local function expandHitboxes()
+    local coinsFolder = workspace:FindFirstChild("MapCoins")
+    if not coinsFolder then
+        return
     end
 
-    part.Size = Vector3.new(
-        COIN_HITBOX,
-        COIN_HITBOX,
-        COIN_HITBOX
-    )
+    for _, coin in ipairs(coinsFolder:GetDescendants()) do
+        if coin:IsA("BasePart") then
+            if originalSizes[coin] == nil then
+                originalSizes[coin] = coin.Size
+            end
 
-    part.CanTouch = true
+            coin.Size = Vector3.new(
+                COIN_HITBOX,
+                COIN_HITBOX,
+                COIN_HITBOX
+            )
+        end
+    end
 end
 
+-- Восстановление исходных размеров
 local function restoreHitboxes()
     for part, size in pairs(originalSizes) do
         if part and part.Parent then
@@ -161,149 +138,102 @@ local function restoreHitboxes()
     table.clear(originalSizes)
 end
 
---==================================================
--- NOCLIP
---==================================================
-
+-- Noclip
 local function setNoclip(state)
-    local char = player.Character
-    if not char then return end
+    local character = player.Character
+    if not character then
+        return
+    end
 
-    for _, p in ipairs(char:GetDescendants()) do
-        if p:IsA("BasePart") then
-
+    for _, part in ipairs(character:GetDescendants()) do
+        if part:IsA("BasePart") then
             if state then
-                if originalCollisions[p] == nil then
-                    originalCollisions[p] = p.CanCollide
+                if originalCollisions[part] == nil then
+                    originalCollisions[part] = part.CanCollide
                 end
 
-                p.CanCollide = false
-
+                part.CanCollide = false
             else
-                if originalCollisions[p] ~= nil then
-                    p.CanCollide = originalCollisions[p]
-                    originalCollisions[p] = nil
+                local original = originalCollisions[part]
+
+                if original ~= nil then
+                    part.CanCollide = original
+                    originalCollisions[part] = nil
                 end
             end
         end
     end
 end
 
---==================================================
--- FARM LOOP
---==================================================
-
-RunService.Heartbeat:Connect(function()
-
-    if not enabled then return end
-
-    -- Не работаем, если сам сталкер
-
-    if isSelfStalker() then
+-- Сбор монеты
+local function collectCoin(hrp, coin)
+    if not coin or not coin.Parent then
         return
     end
-
-    local char = player.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
-
-    if not hrp then return end
-
-    -- Ищем ближайшую безопасную монету
-
-    local coin, noCoins = getNearestSafeCoin(hrp)
-
-    -- Если монет больше нет, идём в безопасную локацию
-
-    if noCoins then
-
-        if (hrp.Position - SAFE_POSITION).Magnitude > 3 then
-            hrp.CFrame = CFrame.new(SAFE_POSITION)
-
-            hrp.AssemblyLinearVelocity = Vector3.zero
-            hrp.AssemblyAngularVelocity = Vector3.zero
-        end
-
-        return
-    end
-
-    -- Если все монеты опасны, остаёмся на месте
-
-    if not coin then
-        return
-    end
-
-    local part = getPart(coin)
-    if not part then return end
-
-    -- Расширяем хитбокс
-
-    expandHitbox(part)
-
-    -- Телепорт к монете
-
-    hrp.CFrame = CFrame.new(
-        getPosition(coin) - Vector3.new(0, DEPTH, 0)
-    )
-
-    hrp.AssemblyLinearVelocity = Vector3.zero
-    hrp.AssemblyAngularVelocity = Vector3.zero
-
-    -- Сбор монеты
 
     if firetouchinterest then
-        firetouchinterest(hrp, part, 0)
-        firetouchinterest(hrp, part, 1)
+        firetouchinterest(hrp, coin, 0)
+        task.wait()
+        firetouchinterest(hrp, coin, 1)
+    end
+end
+
+-- Основной цикл фарма
+RunService.Heartbeat:Connect(function()
+    if not enabled then
+        return
     end
 
-end)
+    local character = player.Character
+    if not character then
+        return
+    end
 
---==================================================
--- NOCLIP LOOP
---==================================================
-
-RunService.Stepped:Connect(function()
-
-    if not enabled or isSelfStalker() then
+    -- Если игрок сам стал сталкером, отключаем фарм
+    if isPlayerStalker() then
+        restoreHitboxes()
         setNoclip(false)
         return
     end
 
+    local hrp = character:FindFirstChild("HumanoidRootPart")
+    if not hrp then
+        return
+    end
+
+    expandHitboxes()
     setNoclip(true)
 
+    local coin = getNearestSafeCoin(hrp)
+
+    -- Если безопасных монет нет, ничего не делаем
+    if not coin then
+        return
+    end
+
+    hrp.CFrame = coin.CFrame + Vector3.new(0, DEPTH, 0)
+    collectCoin(hrp, coin)
 end)
 
---==================================================
--- FARM TOGGLE
---==================================================
+-- Восстановление после респавна
+player.CharacterAdded:Connect(function()
+    table.clear(originalCollisions)
+end)
 
+-- Переключатель Farm
 AutomationTab:CreateToggle({
     Name = "Farm",
     CurrentValue = false,
     Flag = "FarmToggle",
-
     Callback = function(Value)
-
         enabled = Value
 
         if not enabled then
             restoreHitboxes()
             setNoclip(false)
         end
-
     end
 })
-
---==================================================
--- CHARACTER RESPAWN
---==================================================
-
-player.CharacterAdded:Connect(function()
-    table.clear(originalCollisions)
-end)
-
---==================================================
--- NOTIFICATION
---==================================================
 
 Rayfield:Notify({
     Title = "Automation",
