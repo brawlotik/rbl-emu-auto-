@@ -1,19 +1,41 @@
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
 
 local player = Players.LocalPlayer
+
+--------------------------------------------------
+-- SETTINGS
+--------------------------------------------------
 
 local DEPTH = 6
 local COIN_HITBOX = 5
 local KILLER_DISTANCE = 35
 
 local enabled = false
+local teleportSpeed = 100
+
+local distanceMurderEnabled = false
+local safeDistance = 35
+local distanceActive = false
+
+local espEnabled = false
+local espMurder = true
+local espSurvivor = true
 
 local originalSizes = {}
 local originalCollisions = {}
 
--- Rayfield UI
+local farmTween = nil
+local distanceTween = nil
+
+local ESP_NAME = "StalkerESP"
+
+--------------------------------------------------
+-- RAYFIELD UI
+--------------------------------------------------
+
 local Rayfield = loadstring(game:HttpGet(
     "https://sirius.menu/rayfield"
 ))()
@@ -31,7 +53,7 @@ local AutomationTab = Window:CreateTab("Automation", 4483362458)
 local VisualTab = Window:CreateTab("Visual", 4483362458)
 
 --------------------------------------------------
--- AUTOMATION
+-- AUTOMATION FUNCTIONS
 --------------------------------------------------
 
 local function getPart(coin)
@@ -47,7 +69,6 @@ local function getPart(coin)
     return nil
 end
 
--- Проверка: не является ли игрок сталкером
 local function isPlayerStalker()
     local character = player.Character
 
@@ -58,7 +79,6 @@ local function isPlayerStalker()
     return character:FindFirstChild("StalkerBody", true) ~= nil
 end
 
--- Проверка безопасности монеты
 local function isCoinSafe(coinPosition)
     for _, obj in ipairs(workspace:GetDescendants()) do
         if obj:IsA("BasePart") and obj.Name == "StalkerBody" then
@@ -73,7 +93,6 @@ local function isCoinSafe(coinPosition)
     return true
 end
 
--- Поиск ближайшей безопасной монеты
 local function getNearestSafeCoin(hrp)
     local coinsFolder = workspace:FindFirstChild("MapCoins")
 
@@ -100,7 +119,10 @@ local function getNearestSafeCoin(hrp)
     return nearestCoin
 end
 
--- Расширение хитбоксов монет
+--------------------------------------------------
+-- HITBOX
+--------------------------------------------------
+
 local function expandHitboxes()
     local coinsFolder = workspace:FindFirstChild("MapCoins")
 
@@ -123,7 +145,6 @@ local function expandHitboxes()
     end
 end
 
--- Восстановление размеров
 local function restoreHitboxes()
     for part, size in pairs(originalSizes) do
         if part and part.Parent then
@@ -134,7 +155,10 @@ local function restoreHitboxes()
     table.clear(originalSizes)
 end
 
--- Noclip
+--------------------------------------------------
+-- NOCLIP
+--------------------------------------------------
+
 local function setNoclip(state)
     local character = player.Character
 
@@ -162,7 +186,10 @@ local function setNoclip(state)
     end
 end
 
--- Сбор монеты
+--------------------------------------------------
+-- COLLECT COIN
+--------------------------------------------------
+
 local function collectCoin(hrp, coin)
     if not coin or not coin.Parent then
         return
@@ -175,45 +202,243 @@ local function collectCoin(hrp, coin)
     end
 end
 
--- Основной цикл Farm
-RunService.Heartbeat:Connect(function()
-    if not enabled then
+--------------------------------------------------
+-- DISTANCE MURDER HELPERS
+--------------------------------------------------
+
+local function getKillers()
+    local killers = {}
+    local foundCharacters = {}
+
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("BasePart") and obj.Name == "StalkerBody" then
+            if not (player.Character and obj:IsDescendantOf(player.Character)) then
+                local character = obj:FindFirstAncestorOfClass("Model")
+
+                if character and not foundCharacters[character] then
+                    foundCharacters[character] = true
+
+                    local root =
+                        character:FindFirstChild("HumanoidRootPart")
+                        or obj
+
+                    table.insert(killers, root)
+                end
+            end
+        end
+    end
+
+    return killers
+end
+
+local function stopFarmTween()
+    if farmTween then
+        farmTween:Cancel()
+        farmTween = nil
+    end
+end
+
+local function stopDistanceTween()
+    if distanceTween then
+        distanceTween:Cancel()
+        distanceTween = nil
+    end
+end
+
+local function moveAwayFromKillers(hrp, killers)
+    if #killers == 0 then
         return
     end
 
-    local character = player.Character
+    local center = Vector3.zero
+    local averageY = 0
+    local validCount = 0
 
-    if not character then
+    for _, killer in ipairs(killers) do
+        if killer and killer.Parent then
+            center += killer.Position
+            averageY += killer.Position.Y
+            validCount += 1
+        end
+    end
+
+    if validCount == 0 then
         return
     end
 
-    if isPlayerStalker() then
-        restoreHitboxes()
-        setNoclip(false)
+    center = center / validCount
+    averageY = averageY / validCount
+
+    local direction = Vector3.new(
+        hrp.Position.X - center.X,
+        0,
+        hrp.Position.Z - center.Z
+    )
+
+    if direction.Magnitude < 0.01 then
+        direction = Vector3.new(1, 0, 0)
+    end
+
+    direction = direction.Unit
+
+    local targetPosition = center + direction * safeDistance
+
+    targetPosition = Vector3.new(
+        targetPosition.X,
+        averageY,
+        targetPosition.Z
+    )
+
+    local distance = (hrp.Position - targetPosition).Magnitude
+
+    if distance < 1 then
         return
     end
 
-    local hrp = character:FindFirstChild("HumanoidRootPart")
+    stopDistanceTween()
 
-    if not hrp then
-        return
+    local duration = math.max(
+        distance / math.max(teleportSpeed, 1),
+        0.1
+    )
+
+    distanceTween = TweenService:Create(
+        hrp,
+        TweenInfo.new(
+            duration,
+            Enum.EasingStyle.Linear
+        ),
+        {
+            CFrame = CFrame.new(targetPosition)
+        }
+    )
+
+    distanceTween:Play()
+end
+
+--------------------------------------------------
+-- FARM LOOP
+--------------------------------------------------
+
+task.spawn(function()
+    while true do
+        if enabled and not distanceActive then
+            local character = player.Character
+
+            if character and not isPlayerStalker() then
+                local hrp = character:FindFirstChild("HumanoidRootPart")
+
+                if hrp then
+                    expandHitboxes()
+                    setNoclip(true)
+
+                    local coin = getNearestSafeCoin(hrp)
+
+                    if coin and coin.Parent and not distanceActive then
+                        stopFarmTween()
+
+                        local targetCFrame =
+                            coin.CFrame + Vector3.new(0, DEPTH, 0)
+
+                        local distance =
+                            (hrp.Position - targetCFrame.Position).Magnitude
+
+                        local duration = math.max(
+                            distance / math.max(teleportSpeed, 1),
+                            0.05
+                        )
+
+                        farmTween = TweenService:Create(
+                            hrp,
+                            TweenInfo.new(
+                                duration,
+                                Enum.EasingStyle.Linear
+                            ),
+                            {
+                                CFrame = targetCFrame
+                            }
+                        )
+
+                        farmTween:Play()
+
+                        local result = farmTween.Completed:Wait()
+                        farmTween = nil
+
+                        if result == Enum.PlaybackState.Completed
+                            and enabled
+                            and not distanceActive
+                            and coin.Parent then
+
+                            collectCoin(hrp, coin)
+                        end
+                    end
+                end
+            elseif character and isPlayerStalker() then
+                stopFarmTween()
+                restoreHitboxes()
+                setNoclip(false)
+            end
+        end
+
+        task.wait(0.05)
     end
-
-    expandHitboxes()
-    setNoclip(true)
-
-    local coin = getNearestSafeCoin(hrp)
-
-    -- Если безопасных монет нет, остаёмся на месте
-    if not coin then
-        return
-    end
-
-    hrp.CFrame = coin.CFrame + Vector3.new(0, DEPTH, 0)
-    collectCoin(hrp, coin)
 end)
 
--- Переключатель Farm
+--------------------------------------------------
+-- DISTANCE MURDER LOOP
+--------------------------------------------------
+
+task.spawn(function()
+    while true do
+        if distanceMurderEnabled then
+            local character = player.Character
+            local hrp = character
+                and character:FindFirstChild("HumanoidRootPart")
+
+            if hrp and not isPlayerStalker() then
+                local killers = getKillers()
+                local shouldEscape = false
+
+                for _, killer in ipairs(killers) do
+                    if killer and killer.Parent then
+                        local distance = (
+                            Vector3.new(hrp.Position.X, 0, hrp.Position.Z) -
+                            Vector3.new(killer.Position.X, 0, killer.Position.Z)
+                        ).Magnitude
+
+                        if distance <= safeDistance + 10 then
+                            shouldEscape = true
+                            break
+                        end
+                    end
+                end
+
+                if shouldEscape then
+                    distanceActive = true
+                    stopFarmTween()
+
+                    moveAwayFromKillers(hrp, killers)
+                else
+                    distanceActive = false
+                    stopDistanceTween()
+                end
+            else
+                distanceActive = false
+                stopDistanceTween()
+            end
+        else
+            distanceActive = false
+            stopDistanceTween()
+        end
+
+        task.wait(0.2)
+    end
+end)
+
+--------------------------------------------------
+-- AUTOMATION UI
+--------------------------------------------------
+
 AutomationTab:CreateToggle({
     Name = "Farm",
     CurrentValue = false,
@@ -222,9 +447,22 @@ AutomationTab:CreateToggle({
         enabled = Value
 
         if not enabled then
+            stopFarmTween()
             restoreHitboxes()
             setNoclip(false)
         end
+    end
+})
+
+AutomationTab:CreateSlider({
+    Name = "Teleport Speed",
+    Range = {10, 500},
+    Increment = 10,
+    Suffix = " studs/s",
+    CurrentValue = 100,
+    Flag = "TeleportSpeed",
+    Callback = function(Value)
+        teleportSpeed = Value
     end
 })
 
@@ -232,13 +470,6 @@ AutomationTab:CreateToggle({
 -- VISUAL / ESP
 --------------------------------------------------
 
-local espEnabled = false
-local espMurder = true
-local espSurvivor = true
-
-local ESP_NAME = "StalkerESP"
-
--- Удаление ESP
 local function removeESP(target)
     local character = target.Character
 
@@ -253,7 +484,6 @@ local function removeESP(target)
     end
 end
 
--- Создание ESP
 local function createESP(target, color)
     local character = target.Character
 
@@ -277,7 +507,6 @@ local function createESP(target, color)
     highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
 end
 
--- Обновление ESP
 local function updateESP()
     for _, target in ipairs(Players:GetPlayers()) do
         if target ~= player then
@@ -304,7 +533,10 @@ local function updateESP()
     end
 end
 
--- Главный ESP
+--------------------------------------------------
+-- VISUAL UI
+--------------------------------------------------
+
 VisualTab:CreateToggle({
     Name = "ESP",
     CurrentValue = false,
@@ -315,7 +547,6 @@ VisualTab:CreateToggle({
     end
 })
 
--- Подсветка убийцы
 VisualTab:CreateToggle({
     Name = "Murder",
     CurrentValue = true,
@@ -326,7 +557,6 @@ VisualTab:CreateToggle({
     end
 })
 
--- Подсветка обычных игроков
 VisualTab:CreateToggle({
     Name = "Survivor",
     CurrentValue = true,
@@ -337,7 +567,36 @@ VisualTab:CreateToggle({
     end
 })
 
--- Автоматическое обновление ESP
+VisualTab:CreateToggle({
+    Name = "Distance Murder",
+    CurrentValue = false,
+    Flag = "DistanceMurder",
+    Callback = function(Value)
+        distanceMurderEnabled = Value
+
+        if not Value then
+            distanceActive = false
+            stopDistanceTween()
+        end
+    end
+})
+
+VisualTab:CreateSlider({
+    Name = "Safe Distance",
+    Range = {10, 150},
+    Increment = 5,
+    Suffix = " studs",
+    CurrentValue = 35,
+    Flag = "SafeDistance",
+    Callback = function(Value)
+        safeDistance = Value
+    end
+})
+
+--------------------------------------------------
+-- ESP UPDATE
+--------------------------------------------------
+
 task.spawn(function()
     while true do
         if espEnabled then
@@ -348,21 +607,27 @@ task.spawn(function()
     end
 end)
 
--- Удаление ESP при выходе игрока
 Players.PlayerRemoving:Connect(function(target)
     removeESP(target)
 end)
 
 --------------------------------------------------
--- CHARACTER / CLEANUP
+-- CHARACTER CLEANUP
 --------------------------------------------------
 
 player.CharacterAdded:Connect(function()
+    stopFarmTween()
+    stopDistanceTween()
+
     table.clear(originalCollisions)
 end)
 
+--------------------------------------------------
+-- NOTIFICATION
+--------------------------------------------------
+
 Rayfield:Notify({
     Title = "Automation",
-    Content = "Farm and Visual Systems Loaded!",
+    Content = "Farm, ESP and Distance Murder Loaded!",
     Duration = 4
 })
