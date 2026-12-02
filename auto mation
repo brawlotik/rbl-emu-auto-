@@ -28,19 +28,12 @@ local Window = Rayfield:CreateWindow({
 })
 
 local AutomationTab = Window:CreateTab("Automation", 4483362458)
+local VisualTab = Window:CreateTab("Visual", 4483362458)
 
--- Получение позиции объекта
-local function getPosition(obj)
-    if obj:IsA("BasePart") then
-        return obj.Position
-    elseif obj:IsA("Model") then
-        return obj:GetPivot().Position
-    end
+--------------------------------------------------
+-- AUTOMATION
+--------------------------------------------------
 
-    return nil
-end
-
--- Получение основной детали монеты
 local function getPart(coin)
     if coin:IsA("BasePart") then
         return coin
@@ -57,6 +50,7 @@ end
 -- Проверка: не является ли игрок сталкером
 local function isPlayerStalker()
     local character = player.Character
+
     if not character then
         return false
     end
@@ -64,7 +58,7 @@ local function isPlayerStalker()
     return character:FindFirstChild("StalkerBody", true) ~= nil
 end
 
--- Проверка опасности монеты
+-- Проверка безопасности монеты
 local function isCoinSafe(coinPosition)
     for _, obj in ipairs(workspace:GetDescendants()) do
         if obj:IsA("BasePart") and obj.Name == "StalkerBody" then
@@ -82,6 +76,7 @@ end
 -- Поиск ближайшей безопасной монеты
 local function getNearestSafeCoin(hrp)
     local coinsFolder = workspace:FindFirstChild("MapCoins")
+
     if not coinsFolder then
         return nil
     end
@@ -108,6 +103,7 @@ end
 -- Расширение хитбоксов монет
 local function expandHitboxes()
     local coinsFolder = workspace:FindFirstChild("MapCoins")
+
     if not coinsFolder then
         return
     end
@@ -127,7 +123,7 @@ local function expandHitboxes()
     end
 end
 
--- Восстановление исходных размеров
+-- Восстановление размеров
 local function restoreHitboxes()
     for part, size in pairs(originalSizes) do
         if part and part.Parent then
@@ -141,6 +137,7 @@ end
 -- Noclip
 local function setNoclip(state)
     local character = player.Character
+
     if not character then
         return
     end
@@ -178,18 +175,18 @@ local function collectCoin(hrp, coin)
     end
 end
 
--- Основной цикл фарма
+-- Основной цикл Farm
 RunService.Heartbeat:Connect(function()
     if not enabled then
         return
     end
 
     local character = player.Character
+
     if not character then
         return
     end
 
-    -- Если игрок сам стал сталкером, отключаем фарм
     if isPlayerStalker() then
         restoreHitboxes()
         setNoclip(false)
@@ -197,6 +194,7 @@ RunService.Heartbeat:Connect(function()
     end
 
     local hrp = character:FindFirstChild("HumanoidRootPart")
+
     if not hrp then
         return
     end
@@ -206,18 +204,13 @@ RunService.Heartbeat:Connect(function()
 
     local coin = getNearestSafeCoin(hrp)
 
-    -- Если безопасных монет нет, ничего не делаем
+    -- Если безопасных монет нет, остаёмся на месте
     if not coin then
         return
     end
 
     hrp.CFrame = coin.CFrame + Vector3.new(0, DEPTH, 0)
     collectCoin(hrp, coin)
-end)
-
--- Восстановление после респавна
-player.CharacterAdded:Connect(function()
-    table.clear(originalCollisions)
 end)
 
 -- Переключатель Farm
@@ -235,8 +228,141 @@ AutomationTab:CreateToggle({
     end
 })
 
+--------------------------------------------------
+-- VISUAL / ESP
+--------------------------------------------------
+
+local espEnabled = false
+local espMurder = true
+local espSurvivor = true
+
+local ESP_NAME = "StalkerESP"
+
+-- Удаление ESP
+local function removeESP(target)
+    local character = target.Character
+
+    if not character then
+        return
+    end
+
+    local highlight = character:FindFirstChild(ESP_NAME)
+
+    if highlight then
+        highlight:Destroy()
+    end
+end
+
+-- Создание ESP
+local function createESP(target, color)
+    local character = target.Character
+
+    if not character then
+        return
+    end
+
+    local highlight = character:FindFirstChild(ESP_NAME)
+
+    if not highlight then
+        highlight = Instance.new("Highlight")
+        highlight.Name = ESP_NAME
+        highlight.Adornee = character
+        highlight.Parent = character
+    end
+
+    highlight.FillColor = color
+    highlight.OutlineColor = color
+    highlight.FillTransparency = 0.5
+    highlight.OutlineTransparency = 0
+    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+end
+
+-- Обновление ESP
+local function updateESP()
+    for _, target in ipairs(Players:GetPlayers()) do
+        if target ~= player then
+            local character = target.Character
+
+            if not espEnabled or not character then
+                removeESP(target)
+                continue
+            end
+
+            local isMurder =
+                character:FindFirstChild("StalkerBody", true) ~= nil
+
+            if isMurder and espMurder then
+                createESP(target, Color3.fromRGB(255, 0, 0))
+
+            elseif not isMurder and espSurvivor then
+                createESP(target, Color3.fromRGB(0, 255, 0))
+
+            else
+                removeESP(target)
+            end
+        end
+    end
+end
+
+-- Главный ESP
+VisualTab:CreateToggle({
+    Name = "ESP",
+    CurrentValue = false,
+    Flag = "ESP_Toggle",
+    Callback = function(Value)
+        espEnabled = Value
+        updateESP()
+    end
+})
+
+-- Подсветка убийцы
+VisualTab:CreateToggle({
+    Name = "Murder",
+    CurrentValue = true,
+    Flag = "ESP_Murder",
+    Callback = function(Value)
+        espMurder = Value
+        updateESP()
+    end
+})
+
+-- Подсветка обычных игроков
+VisualTab:CreateToggle({
+    Name = "Survivor",
+    CurrentValue = true,
+    Flag = "ESP_Survivor",
+    Callback = function(Value)
+        espSurvivor = Value
+        updateESP()
+    end
+})
+
+-- Автоматическое обновление ESP
+task.spawn(function()
+    while true do
+        if espEnabled then
+            updateESP()
+        end
+
+        task.wait(0.25)
+    end
+end)
+
+-- Удаление ESP при выходе игрока
+Players.PlayerRemoving:Connect(function(target)
+    removeESP(target)
+end)
+
+--------------------------------------------------
+-- CHARACTER / CLEANUP
+--------------------------------------------------
+
+player.CharacterAdded:Connect(function()
+    table.clear(originalCollisions)
+end)
+
 Rayfield:Notify({
     Title = "Automation",
-    Content = "Farm System Loaded!",
+    Content = "Farm and Visual Systems Loaded!",
     Duration = 4
 })
