@@ -41,7 +41,6 @@ local player = Players.LocalPlayer
 
 local cfg = {
     danger = 25,         -- stalker danger radius (studs)
-    hitbox = 14,         -- coin hitbox size
     depth = 6,           -- offset below the coin
 }
 
@@ -88,13 +87,13 @@ local alive = true
 local enabled = false
 local selfStalker = false
 
-local mode = "idle"      -- "coin" | "idle"
+local mode = "idle"      -- "coin" | "evade" | "idle"
 local currentCoin = nil
 local currentPart = nil
 local homeCFrame = nil   -- position before Farm was enabled
 local holdCFrame = nil   -- position to hold while waiting for a safe coin
+local evadeCFrame = nil  -- dynamically chosen escape position when no safe coin is available
 local lastTouch = 0
-local originalSizes = {}
 local originalCollisions = {}
 local charParts = {}
 local stalkerParts = {}
@@ -226,28 +225,45 @@ local function isDangerous(pos)
     return false
 end
 
---==================================================
--- HITBOX
---==================================================
 
-local function expandHitbox(part)
-    if not part or not part.Parent then return end
-
-    if not originalSizes[part] then
-        originalSizes[part] = part.Size
-    end
-
-    part.Size = Vector3.new(cfg.hitbox, cfg.hitbox, cfg.hitbox)
-    part.CanTouch = true
-end
-
-local function restoreHitboxes()
-    for part, size in pairs(originalSizes) do
-        if part and part.Parent then
-            part.Size = size
+local function nearestStalkerDistance(pos)
+    local nearest = math.huge
+    for i = 1, #killerPositions do
+        local distance = (killerPositions[i] - pos).Magnitude
+        if distance < nearest then
+            nearest = distance
         end
     end
-    table.clear(originalSizes)
+    return nearest
+end
+
+-- Выбираем направление, в котором точка будет дальше всего от всех известных сталкеров.
+-- Это динамическое уклонение, а не заранее заданная безопасная позиция.
+local function findEscapePosition(fromPos)
+    local escapeDistance = math.min(math.max(cfg.danger * 3, 55), 120)
+    local bestPosition = fromPos
+    local bestClearance = -math.huge
+
+    for index = 0, 15 do
+        local angle = (math.pi * 2 * index) / 16
+        local direction = Vector3.new(math.cos(angle), 0, math.sin(angle))
+        local candidate = fromPos + direction * escapeDistance
+        local clearance = math.huge
+
+        for i = 1, #killerPositions do
+            local distance = (candidate - killerPositions[i]).Magnitude
+            if distance < clearance then
+                clearance = distance
+            end
+        end
+
+        if clearance > bestClearance then
+            bestClearance = clearance
+            bestPosition = candidate
+        end
+    end
+
+    return bestPosition
 end
 
 --==================================================
@@ -298,6 +314,7 @@ local function onCharacter(char)
     mode = "idle"
     homeCFrame = nil
     holdCFrame = nil
+    evadeCFrame = nil
 end
 
 if player.Character then
@@ -344,7 +361,6 @@ local function decide()
     if not needNew then return end
 
     local previousMode = mode
-    restoreHitboxes()
     currentCoin, currentPart = nil, nil
 
     if previousMode ~= "coin" and not homeCFrame then
@@ -355,16 +371,34 @@ local function decide()
     if coin then
         currentCoin = coin
         currentPart = getPart(coin)
-        expandHitbox(currentPart)
         mode = "coin"
+        holdCFrame = nil
+        evadeCFrame = nil
+        return
+    end
+
+    -- Если безопасных монет не осталось, не стоим на месте рядом с мардером:
+    -- выбираем точку с максимальным удалением от известных сталкеров.
+    local threatDistance = nearestStalkerDistance(hrp.Position)
+    local evadeTrigger = math.max(cfg.danger * 4, 60)
+
+    if threatDistance <= evadeTrigger then
+        -- Не пересчитываем точку каждый тик без необходимости; обновляем её,
+        -- когда угроза снова подходит близко.
+        if previousMode ~= "evade" or threatDistance <= math.max(cfg.danger * 2, 25) or not evadeCFrame then
+            evadeCFrame = CFrame.new(findEscapePosition(hrp.Position))
+        end
+        mode = "evade"
+        holdCFrame = nil
     else
-        -- No safe coin is available: stay here and keep checking.
         mode = "idle"
+        evadeCFrame = nil
         if previousMode ~= "idle" then
             holdCFrame = hrp.CFrame
         end
     end
 end
+
 
 task.spawn(function()
     while alive do
@@ -372,10 +406,10 @@ task.spawn(function()
             if selfStalker then
                 -- мы сами сталкер: фарм не работает
                 restoreCollisions()
-                restoreHitboxes()
                 currentCoin, currentPart = nil, nil
                 mode = "idle"
                 holdCFrame = nil
+                evadeCFrame = nil
             else
                 local ok, err = pcall(decide)
                 if not ok then
@@ -408,6 +442,10 @@ connect(RunService.Heartbeat, function()
             firetouchinterest(hrp, currentPart, 0)
             firetouchinterest(hrp, currentPart, 1)
         end
+
+    elseif mode == "evade" and evadeCFrame then
+        hrp.CFrame = evadeCFrame
+        stopMotion(hrp)
 
     elseif mode == "idle" and holdCFrame then
         hrp.CFrame = holdCFrame
@@ -1091,10 +1129,10 @@ setEnabled = function(value)
     end
 
     local hrp = getHRP()
-    local wasHidden = (mode == "coin" or mode == "idle")
+    local wasHidden = (mode == "coin" or mode == "idle" or mode == "evade")
 
-    restoreHitboxes()
     currentCoin, currentPart = nil, nil
+    evadeCFrame = nil
 
     -- возвращаем с подземной позиции на место, откуда начали
     if hrp and homeCFrame and wasHidden then
@@ -1120,12 +1158,9 @@ local LANGUAGE_TRANSLATIONS = {
     en = {
         MAIN_TAB = "Main",
         FARM = "Farm",
-        FARM_DESC = "Teleport below the nearest safe coin and stay there until it disappears or becomes dangerous.",
+        FARM_DESC = "Farm the nearest safe coin. If no safe coin is available and a stalker gets close, move away automatically.",
         DANGER_RADIUS = "Danger radius (studs)",
-        COIN_HITBOX = "Coin hitbox size",
         COIN_DEPTH = "Offset below coin",
-        DISTANCE_MURDER_UNAVAILABLE = "Distance Murder (game API required)",
-        DISTANCE_MURDER_DESC = "Requires the game's server-side damage event or built-in damage mechanism.",
         PLAYER_TAB = "Player",
         WALK_SPEED = "Walk speed",
         WALK_SPEED_DESC = "Local Humanoid.WalkSpeed setting",
@@ -1195,17 +1230,14 @@ local LANGUAGE_TRANSLATIONS = {
         RESET_SETTINGS = "Reset settings",
         RESET_SETTINGS_DESC = "Restores default settings (Farm state is not changed)",
         UNLOAD_SCRIPT = "Unload script",
-        UNLOAD_SCRIPT_DESC = "Disables Farm, restores hitboxes and closes the window",
+        UNLOAD_SCRIPT_DESC = "Disables Farm and closes the window",
     },
     ru = {
         MAIN_TAB = "Главная",
         FARM = "Фарм",
-        FARM_DESC = "Телепортируется под ближайшую безопасную монету и остаётся там, пока она не исчезнет или не станет опасной.",
+        FARM_DESC = "Фармит ближайшую безопасную монету. Если безопасных монет нет и сталкер приближается, автоматически уклоняется от него.",
         DANGER_RADIUS = "Радиус опасности (studs)",
-        COIN_HITBOX = "Размер хитбокса монеты",
         COIN_DEPTH = "Смещение под монетой",
-        DISTANCE_MURDER_UNAVAILABLE = "Distance Murder (нужен API игры)",
-        DISTANCE_MURDER_DESC = "Требуется серверное событие урона или встроенная механика нанесения урона в игре.",
         PLAYER_TAB = "Игрок",
         WALK_SPEED = "Скорость ходьбы",
         WALK_SPEED_DESC = "Локальная настройка Humanoid.WalkSpeed",
@@ -1275,7 +1307,7 @@ local LANGUAGE_TRANSLATIONS = {
         RESET_SETTINGS = "Сбросить настройки",
         RESET_SETTINGS_DESC = "Возвращает настройки по умолчанию (состояние Farm не меняется)",
         UNLOAD_SCRIPT = "Выгрузить скрипт",
-        UNLOAD_SCRIPT_DESC = "Выключает Farm, возвращает хитбоксы и закрывает окно",
+        UNLOAD_SCRIPT_DESC = "Выключает Farm и закрывает окно",
     },
 }
 
@@ -1322,7 +1354,6 @@ local function unload()
     if espHighlightFolder then pcall(function() espHighlightFolder:Destroy() end) espHighlightFolder = nil end
     if espGuiFolder then pcall(function() espGuiFolder:Destroy() end) espGuiFolder = nil end
     if type(setfpscap) == "function" then pcall(setfpscap, 60) end
-    restoreHitboxes()
     restoreCollisions()
 
     for _, c in ipairs(connections) do
@@ -1353,7 +1384,6 @@ env.StalkerAutomationUnload = unload
 
 local DEFAULTS = {
     danger = cfg.danger,
-    hitbox = cfg.hitbox,
     depth = cfg.depth,
     walkSpeed = playerCfg.walkSpeed,
     jumpPower = playerCfg.jumpPower,
@@ -1419,7 +1449,6 @@ local NOTICE_TRANSLATIONS = {
         ["Could not delete '"] = "Не удалось удалить «",
         ["Settings restored to defaults"] = "Настройки сброшены к значениям по умолчанию",
         ["Hub loaded: Main / Player / ESP / Misc / Settings"] = "Хаб загружен: Main / Player / ESP / Misc / Settings",
-        ["This game-specific server damage API was not found in the supplied script."] = "В исходном скрипте не найдено игровое серверное API для нанесения урона.",
     },
 }
 
@@ -1476,15 +1505,6 @@ UI.danger = Tab:Slider({
     end,
 })
 
-UI.hitbox = Tab:Slider({
-    Title = "loc:COIN_HITBOX",
-    Step = 1,
-    Value = { Min = 5, Max = 60, Default = cfg.hitbox },
-    Callback = function(value)
-        cfg.hitbox = tonumber(value) or cfg.hitbox
-        if currentPart then expandHitbox(currentPart) end
-    end,
-})
 
 UI.depth = Tab:Slider({
     Title = "loc:COIN_DEPTH",
@@ -1495,14 +1515,6 @@ UI.depth = Tab:Slider({
     end,
 })
 
-Tab:Button({
-    Title = "loc:DISTANCE_MURDER_UNAVAILABLE",
-    Desc = "loc:DISTANCE_MURDER_DESC",
-    Icon = "info",
-    Callback = function()
-        notify("Distance Murder", "This game-specific server damage API was not found in the supplied script.", 8)
-    end,
-})
 
 --==================================================
 -- PLAYER TAB
@@ -2017,7 +2029,6 @@ end
 
 local function resetDefaults()
     cfg.danger = DEFAULTS.danger
-    cfg.hitbox = DEFAULTS.hitbox
     cfg.depth = DEFAULTS.depth
     playerCfg.walkSpeed = DEFAULTS.walkSpeed
     playerCfg.jumpPower = DEFAULTS.jumpPower
@@ -2053,7 +2064,6 @@ local function resetDefaults()
     setFpsCounter(false)
 
     setElement(UI.danger, DEFAULTS.danger)
-    setElement(UI.hitbox, DEFAULTS.hitbox)
     setElement(UI.depth, DEFAULTS.depth)
 
     setElement(ExtraUI.walkSpeed, DEFAULTS.walkSpeed)
@@ -2083,9 +2093,6 @@ local function resetDefaults()
     setElement(ExtraUI.espCoinColor, Color3.fromRGB(255, 220, 70))
     applyPlayerStats()
 
-    if currentPart then
-        expandHitbox(currentPart)
-    end
 end
 
 -- выбор конфига
