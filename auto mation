@@ -1,8 +1,7 @@
 --==================================================
 -- STALKER AUTOMATION (WindUI)
 --==================================================
--- Farm: телепорт под ближайшую безопасную монету, переход на следующую по таймеру,
--- уход на безопасную точку, если рядом сталкеры.
+-- Farm: stay under the nearest safe coin until it disappears or becomes dangerous.
 -- Если библиотека не загрузилась, замени LIB_URL.
 
 local LIB_URL = "https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"
@@ -41,13 +40,9 @@ local player = Players.LocalPlayer
 --==================================================
 
 local cfg = {
-    interval = 3,        -- сек на одной монете до перехода на следующую
-    useTimer = true,     -- переходить по таймеру
-    danger = 25,         -- радиус опасности вокруг монеты (studs)
-    hitbox = 14,         -- размер хитбокса монеты (куб)
-    depth = 6,           -- глубина под монетой
-    fleeToSafe = true,   -- уходить на безопасную точку, если все монеты опасны
-    debug = false,       -- лог состояния в консоль (F9)
+    danger = 25,         -- stalker danger radius (studs)
+    hitbox = 14,         -- coin hitbox size
+    depth = 6,           -- offset below the coin
 }
 
 local playerCfg = {
@@ -84,7 +79,6 @@ local miscCfg = {
     fpsCap = 60,
 }
 
-local SAFE_POSITION = Vector3.new(268, 11, -34)
 
 --==================================================
 -- STATE
@@ -94,15 +88,12 @@ local alive = true
 local enabled = false
 local selfStalker = false
 
-local mode = "idle"      -- "coin" | "safe" | "idle"
+local mode = "idle"      -- "coin" | "idle"
 local currentCoin = nil
 local currentPart = nil
-local switchAt = 0
-local homeCFrame = nil   -- где стоял до включения фарма
-local holdCFrame = nil   -- точка удержания в режиме idle
+local homeCFrame = nil   -- position before Farm was enabled
+local holdCFrame = nil   -- position to hold while waiting for a safe coin
 local lastTouch = 0
-
-local visited = setmetatable({}, { __mode = "k" })
 local originalSizes = {}
 local originalCollisions = {}
 local charParts = {}
@@ -110,9 +101,6 @@ local stalkerParts = {}
 local killerPositions = {}
 local connections = {}
 local charConn = nil
-local lastSeen = {}      -- последние известные позиции монет
-local lastStats = nil    -- статистика последней проверки монет
-local lastDebug = 0
 
 local flyVelocity = nil
 local flyGyro = nil
@@ -318,155 +306,63 @@ end
 connect(player.CharacterAdded, onCharacter)
 
 --==================================================
--- COIN SELECTION
+-- COIN SELECTION (nearest safe coin, no timer)
 --==================================================
 
--- ближайшая безопасная монета, которую ещё не посещали
-local function pickCoin(fromPos, current)
+local function pickCoin(fromPos)
     local mapCoins = workspace:FindFirstChild("MapCoins")
+    if not mapCoins then return nil end
 
-    if not mapCoins then
-        lastStats = { folder = false }
-        return nil, false
-    end
-
-    local coins = mapCoins:GetChildren()
-
-    -- статистика для диагностики и запоминание позиций монет
-    local stats = { folder = true, total = #coins, noPart = 0, dangerous = 0, safe = 0 }
-    lastStats = stats
-
-    if #coins == 0 then
-        return nil, true -- монет нет вообще
-    end
-
-    table.clear(lastSeen)
-
-    for _, coin in ipairs(coins) do
-        if getPart(coin) then
+    local best, bestDist = nil, nil
+    for _, coin in ipairs(mapCoins:GetChildren()) do
+        local part = getPart(coin)
+        if part then
             local pos = getPosition(coin)
-
-            if #lastSeen < 30 then
-                table.insert(lastSeen, pos)
-            end
-
-            if isDangerous(pos) then
-                stats.dangerous = stats.dangerous + 1
-            else
-                stats.safe = stats.safe + 1
-            end
-        else
-            stats.noPart = stats.noPart + 1
-        end
-    end
-
-    local function search(skipVisited)
-        local best, bestDist = nil, nil
-
-        for _, coin in ipairs(coins) do
-            if not (skipVisited and visited[coin]) then
-                local part = getPart(coin)
-
-                if part then
-                    local pos = getPosition(coin)
-
-                    if not isDangerous(pos) then
-                        local d = (fromPos - pos).Magnitude
-
-                        if not bestDist or d < bestDist then
-                            best, bestDist = coin, d
-                        end
-                    end
+            if not isDangerous(pos) then
+                local distance = (fromPos - pos).Magnitude
+                if not bestDist or distance < bestDist then
+                    best, bestDist = coin, distance
                 end
             end
         end
-
-        return best
     end
 
-    local coin = search(true)
-
-    if not coin then
-        -- обошли все, начинаем новый круг
-        table.clear(visited)
-        if current then
-            visited[current] = true
-        end
-        coin = search(true) or search(false)
-    end
-
-    return coin, false
-end
-
--- текст состояния для диагностики
-local function diagnose()
-    local s = lastStats
-    local coinsText
-
-    if not s then
-        coinsText = "монеты ещё не проверялись"
-    elseif not s.folder then
-        coinsText = "папки workspace.MapCoins нет"
-    else
-        coinsText = string.format(
-            "монет в MapCoins: %d (безопасных %d, рядом со сталкером %d, без части %d)",
-            s.total, s.safe or 0, s.dangerous or 0, s.noPart or 0
-        )
-    end
-
-    return string.format(
-        "режим=%s, Farm=%s, я сталкер=%s, StreamingEnabled=%s, сталкеров вижу=%d, %s",
-        mode, tostring(enabled), tostring(selfStalker),
-        tostring(workspace.StreamingEnabled), #killerPositions, coinsText
-    )
+    return best
 end
 
 local function decide()
     local hrp = getHRP()
     if not hrp then return end
 
-    local needNew = false
+    local needNew = mode ~= "coin"
+        or not currentCoin
+        or not currentCoin.Parent
 
-    if mode ~= "coin" or not currentCoin or not currentCoin.Parent then
-        needNew = true
-    elseif isDangerous(getPosition(currentCoin)) then
-        needNew = true
-    elseif cfg.useTimer and os.clock() >= switchAt then
-        visited[currentCoin] = true
+    if not needNew and isDangerous(getPosition(currentCoin)) then
         needNew = true
     end
-
     if not needNew then return end
 
-    local prevMode = mode
-    local prevCoin = currentCoin
-
+    local previousMode = mode
     restoreHitboxes()
     currentCoin, currentPart = nil, nil
 
-    if prevMode ~= "coin" and not homeCFrame then
+    if previousMode ~= "coin" and not homeCFrame then
         homeCFrame = hrp.CFrame
     end
 
-    local coin, noCoins = pickCoin(hrp.Position, prevCoin)
-
+    local coin = pickCoin(hrp.Position)
     if coin then
         currentCoin = coin
         currentPart = getPart(coin)
         expandHitbox(currentPart)
-        switchAt = os.clock() + cfg.interval
         mode = "coin"
-    elseif noCoins or cfg.fleeToSafe then
-        mode = "safe"
     else
+        -- No safe coin is available: stay here and keep checking.
         mode = "idle"
-        if prevMode ~= "idle" then
+        if previousMode ~= "idle" then
             holdCFrame = hrp.CFrame
         end
-    end
-
-    if cfg.debug and prevMode ~= mode then
-        print("[Stalker Automation] режим:", prevMode, "->", mode, "|", diagnose())
     end
 end
 
@@ -488,36 +384,8 @@ task.spawn(function()
             end
         end
 
-        -- пока ждём монеты, раз в 3 сек пишем состояние в консоль
-        if cfg.debug and enabled and os.clock() - lastDebug > 3 then
-            lastDebug = os.clock()
-            print("[Stalker Automation]", diagnose())
-        end
 
         task.wait(0.1)
-    end
-end)
-
--- StreamingEnabled: пока мы на безопасной точке, далёкие монеты не подгружаются.
--- Раз в секунду просим сервер подгрузить область вокруг последних известных монет.
-task.spawn(function()
-    local idx = 0
-
-    while alive do
-        if enabled and not selfStalker
-            and (mode == "safe" or mode == "idle")
-            and workspace.StreamingEnabled
-            and #lastSeen > 0 then
-
-            idx = idx % #lastSeen + 1
-            local pos = lastSeen[idx]
-
-            pcall(function()
-                player:RequestStreamAroundAsync(pos, 0.5)
-            end)
-        end
-
-        task.wait(1)
     end
 end)
 
@@ -541,14 +409,6 @@ connect(RunService.Heartbeat, function()
             firetouchinterest(hrp, currentPart, 1)
         end
 
-    elseif mode == "safe" then
-        if (hrp.Position - SAFE_POSITION).Magnitude > 3 then
-            hrp.CFrame = CFrame.new(SAFE_POSITION)
-            stopMotion(hrp)
-        else
-            restoreCollisions() -- на месте: возвращаем обычные коллизии
-        end
-
     elseif mode == "idle" and holdCFrame then
         hrp.CFrame = holdCFrame
         stopMotion(hrp)
@@ -556,7 +416,7 @@ connect(RunService.Heartbeat, function()
 end)
 
 connect(RunService.Stepped, function()
-    local farmNoclip = enabled and not selfStalker and mode ~= "safe"
+    local farmNoclip = enabled and not selfStalker and mode == "coin"
     if farmNoclip or playerCfg.noclip then
         applyNoclip()
     elseif next(originalCollisions) ~= nil then
@@ -1145,22 +1005,6 @@ connect(RunService.RenderStepped, function()
     end
 end)
 
-local function teleportToNearestCoin()
-    if enabled then
-        notify("Телепорт", "Сначала выключи Farm")
-        return
-    end
-    local hrp = getHRP()
-    if not hrp then return end
-    local coin = pickCoin(hrp.Position, nil)
-    if not coin then
-        notify("Телепорт", "Безопасная монета не найдена")
-        return
-    end
-    hrp.CFrame = CFrame.new(getPosition(coin) + Vector3.new(0, 4, 0))
-    stopMotion(hrp)
-end
-
 local function teleportToCoordinates(text)
     local x, y, z = tostring(text or ""):match("^%s*([%-%d%.]+)%s*[, ]%s*([%-%d%.]+)%s*[, ]%s*([%-%d%.]+)%s*$")
     x, y, z = tonumber(x), tonumber(y), tonumber(z)
@@ -1183,8 +1027,7 @@ local function copyToClipboard(value, label)
             return
         end
     end
-    notify("Буфер обмена", "setclipboard недоступен; значение в консоли")
-    print("[Stalker Automation] " .. label .. ": " .. tostring(value))
+    notify("Clipboard", "setclipboard is unavailable in this executor", 5)
 end
 
 local function rejoinServer()
@@ -1244,7 +1087,6 @@ setEnabled = function(value)
     enabled = value
 
     if value then
-        table.clear(visited)
         return
     end
 
@@ -1269,6 +1111,183 @@ end
 --==================================================
 -- UI
 --==================================================
+
+--==================================================
+-- LOCALIZATION (English is the default language)
+--==================================================
+
+local LANGUAGE_TRANSLATIONS = {
+    en = {
+        MAIN_TAB = "Main",
+        FARM = "Farm",
+        FARM_DESC = "Teleport below the nearest safe coin and stay there until it disappears or becomes dangerous.",
+        DANGER_RADIUS = "Danger radius (studs)",
+        COIN_HITBOX = "Coin hitbox size",
+        COIN_DEPTH = "Offset below coin",
+        DISTANCE_MURDER_UNAVAILABLE = "Distance Murder (game API required)",
+        DISTANCE_MURDER_DESC = "Requires the game's server-side damage event or built-in damage mechanism.",
+        PLAYER_TAB = "Player",
+        WALK_SPEED = "Walk speed",
+        WALK_SPEED_DESC = "Local Humanoid.WalkSpeed setting",
+        JUMP_POWER = "Jump power",
+        INFINITE_JUMP = "Infinite jump",
+        INFINITE_JUMP_DESC = "Jump again while in the air",
+        NOCLIP_DESC = "Disables CanCollide on character parts",
+        FLY = "Fly",
+        FLY_DESC = "WASD to move, Space to rise, LeftCtrl to descend",
+        FLY_SPEED = "Fly speed",
+        RESET_CHARACTER = "Reset character",
+        RESET_CHARACTER_DESC = "Sets the current Humanoid health to 0",
+        RESPAWN = "Respawn",
+        RESPAWN_DESC = "Requests the character to load again",
+        GODMODE = "Protection / God Mode",
+        GODMODE_DESC = "Not available: the game server controls health and damage",
+        ESP_TAB = "ESP",
+        ESP_PLAYERS = "Players",
+        ESP_STALKERS = "Stalkers",
+        ESP_COINS = "Coins",
+        ESP_BOXES = "Boxes and outlines",
+        ESP_BOXES_DESC = "Highlight outline plus 2D box when Drawing is available",
+        ESP_NAMES = "Names",
+        ESP_DISTANCE = "Distance",
+        ESP_HEALTH = "Health bar",
+        ESP_TRACERS_DESC = "Lines from screen center to targets; requires Drawing in the executor",
+        ESP_TEAM_CHECK = "Team check",
+        ESP_TEAM_CHECK_DESC = "Do not highlight players on your team",
+        ESP_MAX_DISTANCE = "ESP max distance",
+        ESP_PLAYER_COLOR = "Player color",
+        ESP_STALKER_COLOR = "Stalker color",
+        ESP_COIN_COLOR = "Coin color",
+        MISC_TAB = "Misc",
+        FULLBRIGHT_DESC = "Increases brightness and disables global shadows",
+        REMOVE_FOG = "Remove fog",
+        CAMERA_FOV = "Camera FOV",
+        ANTI_AFK_DESC = "Attempts to prevent idle detection through VirtualUser",
+        FPS_COUNTER = "FPS counter",
+        FPS_CAP = "FPS limit",
+        FPS_CAP_DESC = "Works only when setfpscap is available in the executor",
+        TELEPORT_COORDINATES = "Teleport coordinates",
+        TELEPORT_COORDINATES_DESC = "Format: X, Y, Z",
+        TELEPORT_TO_COORDINATES = "Teleport to coordinates",
+        REJOIN = "Rejoin game",
+        SERVER_HOP = "Change server",
+        SERVER_HOP_DESC = "Searches for an available public server for this place",
+        COPY_PLACE_ID = "Copy game ID",
+        COPY_JOB_ID = "Copy server ID",
+        SETTINGS_TAB = "Settings",
+        THEME = "Theme",
+        LANGUAGE = "Language",
+        LANGUAGE_DESC = "Changes all Stalker Automation interface labels.",
+        COPY_WINDUI = "Copy WindUI link",
+        COPY_WINDUI_DESC = "WindUI library repository",
+        ABOUT_AUTHOR = "About the author",
+        ABOUT_AUTHOR_DESC = "Shows the author information available in the source file",
+        TOGGLE_KEY = "Show / hide window key",
+        TOGGLE_KEY_DESC = "Default: RightControl",
+        SELECT_CONFIG = "Select config",
+        NEW_CONFIG_NAME = "New config name",
+        SAVE_CONFIG = "Save config",
+        SAVE_CONFIG_DESC = "Saves to the selected config or creates a new one if a name is entered",
+        LOAD_CONFIG = "Load config",
+        LOAD_CONFIG_DESC = "Applies settings from the selected config",
+        DELETE_CONFIG = "Delete config",
+        DELETE_CONFIG_DESC = "Deletes the selected config",
+        RESET_SETTINGS = "Reset settings",
+        RESET_SETTINGS_DESC = "Restores default settings (Farm state is not changed)",
+        UNLOAD_SCRIPT = "Unload script",
+        UNLOAD_SCRIPT_DESC = "Disables Farm, restores hitboxes and closes the window",
+    },
+    ru = {
+        MAIN_TAB = "Главная",
+        FARM = "Фарм",
+        FARM_DESC = "Телепортируется под ближайшую безопасную монету и остаётся там, пока она не исчезнет или не станет опасной.",
+        DANGER_RADIUS = "Радиус опасности (studs)",
+        COIN_HITBOX = "Размер хитбокса монеты",
+        COIN_DEPTH = "Смещение под монетой",
+        DISTANCE_MURDER_UNAVAILABLE = "Distance Murder (нужен API игры)",
+        DISTANCE_MURDER_DESC = "Требуется серверное событие урона или встроенная механика нанесения урона в игре.",
+        PLAYER_TAB = "Игрок",
+        WALK_SPEED = "Скорость ходьбы",
+        WALK_SPEED_DESC = "Локальная настройка Humanoid.WalkSpeed",
+        JUMP_POWER = "Сила прыжка",
+        INFINITE_JUMP = "Бесконечный прыжок",
+        INFINITE_JUMP_DESC = "Повторный прыжок в воздухе",
+        NOCLIP_DESC = "Отключает CanCollide у частей персонажа",
+        FLY = "Полёт",
+        FLY_DESC = "WASD — движение, Space — вверх, LeftCtrl — вниз",
+        FLY_SPEED = "Скорость полёта",
+        RESET_CHARACTER = "Сбросить персонажа",
+        RESET_CHARACTER_DESC = "Устанавливает здоровье текущего Humanoid в 0",
+        RESPAWN = "Респавн",
+        RESPAWN_DESC = "Запрашивает повторную загрузку персонажа",
+        GODMODE = "Защита / бессмертие",
+        GODMODE_DESC = "Недоступно: здоровье и урон контролирует сервер игры",
+        ESP_TAB = "ESP",
+        ESP_PLAYERS = "Игроки",
+        ESP_STALKERS = "Сталкеры",
+        ESP_COINS = "Монеты",
+        ESP_BOXES = "Рамки и контуры",
+        ESP_BOXES_DESC = "Контур Highlight и 2D-рамка при наличии Drawing",
+        ESP_NAMES = "Имена",
+        ESP_DISTANCE = "Расстояние",
+        ESP_HEALTH = "Полоса здоровья",
+        ESP_TRACERS_DESC = "Линии от центра экрана к целям; требуется Drawing в экзекуторе",
+        ESP_TEAM_CHECK = "Проверка команды",
+        ESP_TEAM_CHECK_DESC = "Не подсвечивать игроков своей команды",
+        ESP_MAX_DISTANCE = "Максимальная дистанция ESP",
+        ESP_PLAYER_COLOR = "Цвет игроков",
+        ESP_STALKER_COLOR = "Цвет сталкеров",
+        ESP_COIN_COLOR = "Цвет монет",
+        MISC_TAB = "Разное",
+        FULLBRIGHT_DESC = "Повышает яркость и отключает глобальные тени",
+        REMOVE_FOG = "Удалить туман",
+        CAMERA_FOV = "FOV камеры",
+        ANTI_AFK_DESC = "Пробует отменять событие простоя через VirtualUser",
+        FPS_COUNTER = "Счётчик FPS",
+        FPS_CAP = "Ограничитель FPS",
+        FPS_CAP_DESC = "Работает только при наличии setfpscap в экзекуторе",
+        TELEPORT_COORDINATES = "Координаты телепорта",
+        TELEPORT_COORDINATES_DESC = "Формат: X, Y, Z",
+        TELEPORT_TO_COORDINATES = "Телепорт по координатам",
+        REJOIN = "Перезайти в игру",
+        SERVER_HOP = "Сменить сервер",
+        SERVER_HOP_DESC = "Ищет свободный публичный сервер этого плейса",
+        COPY_PLACE_ID = "Копировать ID игры",
+        COPY_JOB_ID = "Копировать ID сервера",
+        SETTINGS_TAB = "Настройки",
+        THEME = "Тема оформления",
+        LANGUAGE = "Язык",
+        LANGUAGE_DESC = "Меняет язык всех надписей интерфейса Stalker Automation.",
+        COPY_WINDUI = "Скопировать ссылку WindUI",
+        COPY_WINDUI_DESC = "Репозиторий библиотеки WindUI",
+        ABOUT_AUTHOR = "Информация об авторе",
+        ABOUT_AUTHOR_DESC = "Показывает сведения об авторе, присутствующие в исходном файле",
+        TOGGLE_KEY = "Клавиша показа / скрытия окна",
+        TOGGLE_KEY_DESC = "По умолчанию: RightControl",
+        SELECT_CONFIG = "Выбор конфига",
+        NEW_CONFIG_NAME = "Имя нового конфига",
+        SAVE_CONFIG = "Сохранить конфиг",
+        SAVE_CONFIG_DESC = "Сохраняет в выбранный конфиг или создаёт новый, если введено имя",
+        LOAD_CONFIG = "Загрузить конфиг",
+        LOAD_CONFIG_DESC = "Применяет настройки из выбранного конфига",
+        DELETE_CONFIG = "Удалить конфиг",
+        DELETE_CONFIG_DESC = "Удаляет выбранный конфиг",
+        RESET_SETTINGS = "Сбросить настройки",
+        RESET_SETTINGS_DESC = "Возвращает настройки по умолчанию (состояние Farm не меняется)",
+        UNLOAD_SCRIPT = "Выгрузить скрипт",
+        UNLOAD_SCRIPT_DESC = "Выключает Farm, возвращает хитбоксы и закрывает окно",
+    },
+}
+
+pcall(function()
+    WindUI:Localization({
+        Enabled = true,
+        Prefix = "loc:",
+        DefaultLanguage = "en",
+        Translations = LANGUAGE_TRANSLATIONS,
+    })
+    WindUI:SetLanguage("en")
+end)
 
 local Window = WindUI:CreateWindow({
     Title = "Stalker Automation",
@@ -1332,14 +1351,10 @@ env.StalkerAutomationUnload = unload
 -- MAIN TAB
 --==================================================
 
--- значения по умолчанию (для кнопки сброса)
 local DEFAULTS = {
-    useTimer = cfg.useTimer,
-    interval = cfg.interval,
     danger = cfg.danger,
     hitbox = cfg.hitbox,
     depth = cfg.depth,
-    fleeToSafe = cfg.fleeToSafe,
     walkSpeed = playerCfg.walkSpeed,
     jumpPower = playerCfg.jumpPower,
     flySpeed = playerCfg.flySpeed,
@@ -1347,63 +1362,113 @@ local DEFAULTS = {
     fov = miscCfg.fov,
     fpsCap = miscCfg.fpsCap,
 }
-local DEFAULT_SAFE_POSITION = SAFE_POSITION
 
-local UI = {} -- ссылки на элементы, чтобы сброс и загрузка конфига обновляли интерфейс
+local UI = {}
+local currentLanguage = "en"
+
+local NOTICE_TRANSLATIONS = {
+    en = {
+        ["Введи координаты в формате X, Y, Z"] = "Enter coordinates in the format X, Y, Z",
+        ["Скопировано"] = "Copied",
+        [" скопирован"] = " copied",
+        ["Буфер обмена"] = "Clipboard",
+        ["setclipboard недоступен; значение в консоли"] = "setclipboard is unavailable in this executor",
+        ["Перезаход"] = "Rejoin",
+        ["Смена сервера"] = "Server hop",
+        ["Респавн"] = "Respawn",
+        ["Игра не разрешила локальный LoadCharacter: "] = "The game blocked local LoadCharacter: ",
+        ["Защита"] = "Protection",
+        ["Локальный скрипт не может гарантировать бессмертие. Нужна поддержка сервера игры."] = "A local script cannot guarantee invulnerability; server support is required.",
+        ["Функция setfpscap недоступна в этом экзекуторе"] = "setfpscap is not available in this executor",
+        ["Об авторе"] = "About the author",
+        ["Автор Stalker Automation в исходном скрипте не указан. Интерфейс использует библиотеку WindUI от Footagesus."] = "The original script does not identify its author. The interface uses Footagesus' WindUI library.",
+        ["ConfigManager недоступен: нужен writefile в экзекуторе"] = "ConfigManager is unavailable: this executor must support writefile",
+        ["Не удалось открыть конфиг: "] = "Could not open config: ",
+        ["Сохранено: "] = "Saved: ",
+        ["Не удалось сохранить: "] = "Could not save: ",
+        ["Загружено: "] = "Loaded: ",
+        ["Не удалось загрузить «"] = "Could not load '",
+        ["»: "] = "': ",
+        ["Удалено: "] = "Deleted: ",
+        ["Не удалось удалить «"] = "Could not delete '",
+        ["Настройки сброшены к значениям по умолчанию"] = "Settings restored to defaults",
+        ["Хаб загружен: Main / Player / ESP / Misc / Settings"] = "Hub loaded: Main / Player / ESP / Misc / Settings",
+    },
+    ru = {
+        ["Enter coordinates in the format X, Y, Z"] = "Введи координаты в формате X, Y, Z",
+        ["Copied"] = "Скопировано",
+        [" copied"] = " скопирован",
+        ["Clipboard"] = "Буфер обмена",
+        ["setclipboard is unavailable in this executor"] = "setclipboard недоступен в этом экзекуторе",
+        ["Rejoin"] = "Перезаход",
+        ["Server hop"] = "Смена сервера",
+        ["The game blocked local LoadCharacter: "] = "Игра не разрешила локальный LoadCharacter: ",
+        ["Protection"] = "Защита",
+        ["A local script cannot guarantee invulnerability; server support is required."] = "Локальный скрипт не может гарантировать бессмертие. Нужна поддержка сервера игры.",
+        ["setfpscap is not available in this executor"] = "Функция setfpscap недоступна в этом экзекуторе",
+        ["About the author"] = "Об авторе",
+        ["The original script does not identify its author. The interface uses Footagesus' WindUI library."] = "Автор Stalker Automation в исходном скрипте не указан. Интерфейс использует библиотеку WindUI от Footagesus.",
+        ["ConfigManager is unavailable: this executor must support writefile"] = "ConfigManager недоступен: нужен writefile в экзекуторе",
+        ["Could not open config: "] = "Не удалось открыть конфиг: ",
+        ["Saved: "] = "Сохранено: ",
+        ["Could not save: "] = "Не удалось сохранить: ",
+        ["Loaded: "] = "Загружено: ",
+        ["Could not load '"] = "Не удалось загрузить «",
+        ["': "] = "»: ",
+        ["Deleted: "] = "Удалено: ",
+        ["Could not delete '"] = "Не удалось удалить «",
+        ["Settings restored to defaults"] = "Настройки сброшены к значениям по умолчанию",
+        ["Hub loaded: Main / Player / ESP / Misc / Settings"] = "Хаб загружен: Main / Player / ESP / Misc / Settings",
+        ["This game-specific server damage API was not found in the supplied script."] = "В исходном скрипте не найдено игровое серверное API для нанесения урона.",
+    },
+}
+
+local function translateNotice(value)
+    if type(value) ~= "string" then return value end
+    local translations = NOTICE_TRANSLATIONS[currentLanguage]
+    if not translations then return value end
+
+    local keys = {}
+    for sourceText in pairs(translations) do
+        table.insert(keys, sourceText)
+    end
+    table.sort(keys, function(a, b) return #a > #b end)
+
+    for _, sourceText in ipairs(keys) do
+        local escaped = sourceText:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1")
+        value = value:gsub(escaped, function()
+            return translations[sourceText]
+        end)
+    end
+    return value
+end
 
 notify = function(title, content, duration)
     pcall(function()
         WindUI:Notify({
-            Title = title,
-            Content = content,
+            Title = translateNotice(title),
+            Content = translateNotice(content),
             Duration = duration or 4,
         })
     end)
 end
 
 local Tab = Window:Tab({
-    Title = "Main",
+    Title = "loc:MAIN_TAB",
     Icon = "home",
 })
 
--- Farm не сохраняется в конфиг: загрузка конфига не должна сама включать фарм
 Tab:Toggle({
-    Title = "Farm",
-    Desc = "Телепорт под ближайшую безопасную монету",
+    Title = "loc:FARM",
+    Desc = "loc:FARM_DESC",
     Value = false,
     Callback = function(state)
         setEnabled(state)
     end,
 })
 
-UI.useTimer = Tab:Toggle({
-    Title = "Переход по таймеру",
-    Desc = "Если выключено, сидим на монете, пока она не пропадёт",
-    Flag = "useTimer",
-    Value = cfg.useTimer,
-    Callback = function(state)
-        cfg.useTimer = state
-    end,
-})
-
-UI.interval = Tab:Slider({
-    Title = "Интервал, сек",
-    Flag = "interval",
-    Step = 1,
-    Value = { Min = 1, Max = 15, Default = cfg.interval },
-    Callback = function(value)
-        cfg.interval = tonumber(value) or cfg.interval
-        if mode == "coin" then
-            switchAt = math.min(switchAt, os.clock() + cfg.interval)
-        end
-    end,
-})
-
-Tab:Space()
-
 UI.danger = Tab:Slider({
-    Title = "Радиус опасности (studs)",
-    Flag = "danger",
+    Title = "loc:DANGER_RADIUS",
     Step = 1,
     Value = { Min = 10, Max = 100, Default = cfg.danger },
     Callback = function(value)
@@ -1412,21 +1477,17 @@ UI.danger = Tab:Slider({
 })
 
 UI.hitbox = Tab:Slider({
-    Title = "Размер хитбокса монеты",
-    Flag = "hitbox",
+    Title = "loc:COIN_HITBOX",
     Step = 1,
     Value = { Min = 5, Max = 60, Default = cfg.hitbox },
     Callback = function(value)
         cfg.hitbox = tonumber(value) or cfg.hitbox
-        if currentPart then
-            expandHitbox(currentPart)
-        end
+        if currentPart then expandHitbox(currentPart) end
     end,
 })
 
 UI.depth = Tab:Slider({
-    Title = "Глубина под монетой",
-    Flag = "depth",
+    Title = "loc:COIN_DEPTH",
     Step = 1,
     Value = { Min = 2, Max = 15, Default = cfg.depth },
     Callback = function(value)
@@ -1434,83 +1495,12 @@ UI.depth = Tab:Slider({
     end,
 })
 
-Tab:Space()
-
-UI.fleeToSafe = Tab:Toggle({
-    Title = "Уходить на безопасную точку",
-    Desc = "Когда все монеты рядом со сталкерами или монет нет",
-    Flag = "fleeToSafe",
-    Value = cfg.fleeToSafe,
-    Callback = function(state)
-        cfg.fleeToSafe = state
-    end,
-})
-
 Tab:Button({
-    Title = "Запомнить мою позицию как безопасную",
-    Desc = "Нажимай при выключенном Farm, стоя на безопасном месте",
-    Icon = "play",
-    Callback = function()
-        local hrp = getHRP()
-
-        if enabled and mode ~= "safe" then
-            notify("Безопасная точка", "Сначала выключи Farm и встань на безопасное место")
-            return
-        end
-
-        if hrp then
-            SAFE_POSITION = hrp.Position
-            notify(
-                "Безопасная точка",
-                string.format(
-                    "Сохранено: %.0f, %.0f, %.0f",
-                    SAFE_POSITION.X, SAFE_POSITION.Y, SAFE_POSITION.Z
-                )
-            )
-        end
-    end,
-})
-
-Tab:Space()
-
-Tab:Toggle({
-    Title = "Лог в консоль",
-    Desc = "Пишет состояние фарма в консоль (F9) каждые 3 сек и при смене режима",
-    Value = cfg.debug,
-    Callback = function(state)
-        cfg.debug = state
-    end,
-})
-
-Tab:Button({
-    Title = "Диагностика",
-    Desc = "Показывает, сколько монет видит скрипт и почему он стоит на месте",
-    Icon = "play",
-    Callback = function()
-        local text = diagnose()
-        print("[Stalker Automation]", text)
-        notify("Диагностика", text, 10)
-    end,
-})
-
---==================================================
--- SETTINGS TAB
---==================================================
-
-
-Tab:Button({
-    Title = "Телепорт к ближайшей безопасной монете",
-    Desc = "Одноразовый телепорт, не включая Farm",
-    Icon = "coins",
-    Callback = teleportToNearestCoin,
-})
-
-Tab:Button({
-    Title = "Distance Murder — нет API игры",
-    Desc = "Нужен серверный RemoteEvent или механика урона из самой игры",
+    Title = "loc:DISTANCE_MURDER_UNAVAILABLE",
+    Desc = "loc:DISTANCE_MURDER_DESC",
     Icon = "info",
     Callback = function()
-        notify("Distance Murder", "В исходном файле нет серверного события или названия инструмента для нанесения урона. Не стал добавлять неработающую кнопку.", 8)
+        notify("Distance Murder", "This game-specific server damage API was not found in the supplied script.", 8)
     end,
 })
 
@@ -1521,13 +1511,13 @@ Tab:Button({
 local ExtraUI = {}
 
 local PlayerTab = Window:Tab({
-    Title = "Player",
+    Title = "loc:PLAYER_TAB",
     Icon = "user",
 })
 
 ExtraUI.walkSpeed = PlayerTab:Slider({
-    Title = "Скорость ходьбы",
-    Desc = "Локальная настройка Humanoid.WalkSpeed",
+    Title = "loc:WALK_SPEED",
+    Desc = "loc:WALK_SPEED_DESC",
     Flag = "playerWalkSpeed",
     Step = 1,
     Value = { Min = 16, Max = 100, Default = playerCfg.walkSpeed },
@@ -1538,7 +1528,7 @@ ExtraUI.walkSpeed = PlayerTab:Slider({
 })
 
 ExtraUI.jumpPower = PlayerTab:Slider({
-    Title = "Сила прыжка",
+    Title = "loc:JUMP_POWER",
     Flag = "playerJumpPower",
     Step = 1,
     Value = { Min = 25, Max = 150, Default = playerCfg.jumpPower },
@@ -1549,8 +1539,8 @@ ExtraUI.jumpPower = PlayerTab:Slider({
 })
 
 ExtraUI.infiniteJump = PlayerTab:Toggle({
-    Title = "Бесконечный прыжок",
-    Desc = "Повторный прыжок в воздухе",
+    Title = "loc:INFINITE_JUMP",
+    Desc = "loc:INFINITE_JUMP_DESC",
     Flag = "infiniteJump",
     Value = playerCfg.infiniteJump,
     Callback = function(state)
@@ -1560,7 +1550,7 @@ ExtraUI.infiniteJump = PlayerTab:Toggle({
 
 ExtraUI.noclip = PlayerTab:Toggle({
     Title = "Noclip",
-    Desc = "Отключает CanCollide у частей персонажа",
+    Desc = "loc:NOCLIP_DESC",
     Flag = "playerNoclip",
     Value = playerCfg.noclip,
     Callback = function(state)
@@ -1572,8 +1562,8 @@ ExtraUI.noclip = PlayerTab:Toggle({
 })
 
 ExtraUI.fly = PlayerTab:Toggle({
-    Title = "Полёт",
-    Desc = "WASD — движение, Space — вверх, LeftCtrl — вниз",
+    Title = "loc:FLY",
+    Desc = "loc:FLY_DESC",
     Flag = "playerFly",
     Value = playerCfg.fly,
     Callback = function(state)
@@ -1587,7 +1577,7 @@ ExtraUI.fly = PlayerTab:Toggle({
 })
 
 ExtraUI.flySpeed = PlayerTab:Slider({
-    Title = "Скорость полёта",
+    Title = "loc:FLY_SPEED",
     Flag = "flySpeed",
     Step = 5,
     Value = { Min = 20, Max = 200, Default = playerCfg.flySpeed },
@@ -1597,8 +1587,8 @@ ExtraUI.flySpeed = PlayerTab:Slider({
 })
 
 PlayerTab:Button({
-    Title = "Сбросить персонажа",
-    Desc = "Устанавливает здоровье текущего Humanoid в 0",
+    Title = "loc:RESET_CHARACTER",
+    Desc = "loc:RESET_CHARACTER_DESC",
     Icon = "refresh-ccw",
     Callback = function()
         local hum = getHumanoid()
@@ -1607,8 +1597,8 @@ PlayerTab:Button({
 })
 
 PlayerTab:Button({
-    Title = "Респавн",
-    Desc = "Запрашивает повторную загрузку персонажа",
+    Title = "loc:RESPAWN",
+    Desc = "loc:RESPAWN_DESC",
     Icon = "user-round-plus",
     Callback = function()
         local ok, err = pcall(function()
@@ -1622,8 +1612,8 @@ PlayerTab:Button({
 
 PlayerTab:Space()
 PlayerTab:Button({
-    Title = "Защита / бессмертие",
-    Desc = "Не подключено: сервер игры управляет здоровьем и уроном",
+    Title = "loc:GODMODE",
+    Desc = "loc:GODMODE_DESC",
     Icon = "shield-alert",
     Callback = function()
         notify("Защита", "Локальный скрипт не может гарантировать бессмертие. Нужна поддержка сервера игры.", 7)
@@ -1635,55 +1625,55 @@ PlayerTab:Button({
 --==================================================
 
 local ESPTab = Window:Tab({
-    Title = "ESP",
+    Title = "loc:ESP_TAB",
     Icon = "eye",
 })
 
 ExtraUI.espPlayers = ESPTab:Toggle({
-    Title = "Игроки",
+    Title = "loc:ESP_PLAYERS",
     Flag = "espPlayers",
     Value = espCfg.players,
     Callback = function(state) espCfg.players = state end,
 })
 
 ExtraUI.espStalkers = ESPTab:Toggle({
-    Title = "Сталкеры",
+    Title = "loc:ESP_STALKERS",
     Flag = "espStalkers",
     Value = espCfg.stalkers,
     Callback = function(state) espCfg.stalkers = state end,
 })
 
 ExtraUI.espCoins = ESPTab:Toggle({
-    Title = "Монеты",
+    Title = "loc:ESP_COINS",
     Flag = "espCoins",
     Value = espCfg.coins,
     Callback = function(state) espCfg.coins = state end,
 })
 
 ExtraUI.espBoxes = ESPTab:Toggle({
-    Title = "Рамки и контуры",
-    Desc = "Контур Highlight + 2D-рамка при наличии Drawing",
+    Title = "loc:ESP_BOXES",
+    Desc = "loc:ESP_BOXES_DESC",
     Flag = "espBoxes",
     Value = espCfg.boxes,
     Callback = function(state) espCfg.boxes = state end,
 })
 
 ExtraUI.espNames = ESPTab:Toggle({
-    Title = "Имена",
+    Title = "loc:ESP_NAMES",
     Flag = "espNames",
     Value = espCfg.names,
     Callback = function(state) espCfg.names = state end,
 })
 
 ExtraUI.espDistance = ESPTab:Toggle({
-    Title = "Расстояние",
+    Title = "loc:ESP_DISTANCE",
     Flag = "espDistance",
     Value = espCfg.distance,
     Callback = function(state) espCfg.distance = state end,
 })
 
 ExtraUI.espHealth = ESPTab:Toggle({
-    Title = "Полоса здоровья",
+    Title = "loc:ESP_HEALTH",
     Flag = "espHealth",
     Value = espCfg.health,
     Callback = function(state) espCfg.health = state end,
@@ -1691,22 +1681,22 @@ ExtraUI.espHealth = ESPTab:Toggle({
 
 ExtraUI.espTracers = ESPTab:Toggle({
     Title = "Tracers",
-    Desc = "Линии от центра экрана к целям; требует Drawing в экзекуторе",
+    Desc = "loc:ESP_TRACERS_DESC",
     Flag = "espTracers",
     Value = espCfg.tracers,
     Callback = function(state) espCfg.tracers = state end,
 })
 
 ExtraUI.espTeamCheck = ESPTab:Toggle({
-    Title = "Проверка команды",
-    Desc = "Не подсвечивать игроков своей команды",
+    Title = "loc:ESP_TEAM_CHECK",
+    Desc = "loc:ESP_TEAM_CHECK_DESC",
     Flag = "espTeamCheck",
     Value = espCfg.teamCheck,
     Callback = function(state) espCfg.teamCheck = state end,
 })
 
 ExtraUI.espMaxDistance = ESPTab:Slider({
-    Title = "Максимальная дистанция ESP",
+    Title = "loc:ESP_MAX_DISTANCE",
     Flag = "espMaxDistance",
     Step = 50,
     Value = { Min = 100, Max = 3000, Default = espCfg.maxDistance },
@@ -1715,19 +1705,19 @@ ExtraUI.espMaxDistance = ESPTab:Slider({
 
 pcall(function()
     ExtraUI.espPlayerColor = ESPTab:Colorpicker({
-        Title = "Цвет игроков",
+        Title = "loc:ESP_PLAYER_COLOR",
         Flag = "espPlayerColor",
         Default = espCfg.playerColor,
         Callback = function(color) espCfg.playerColor = color end,
     })
     ExtraUI.espStalkerColor = ESPTab:Colorpicker({
-        Title = "Цвет сталкеров",
+        Title = "loc:ESP_STALKER_COLOR",
         Flag = "espStalkerColor",
         Default = espCfg.stalkerColor,
         Callback = function(color) espCfg.stalkerColor = color end,
     })
     ExtraUI.espCoinColor = ESPTab:Colorpicker({
-        Title = "Цвет монет",
+        Title = "loc:ESP_COIN_COLOR",
         Flag = "espCoinColor",
         Default = espCfg.coinColor,
         Callback = function(color) espCfg.coinColor = color end,
@@ -1739,13 +1729,13 @@ end)
 --==================================================
 
 local MiscTab = Window:Tab({
-    Title = "Misc",
+    Title = "loc:MISC_TAB",
     Icon = "sliders-horizontal",
 })
 
 ExtraUI.fullbright = MiscTab:Toggle({
     Title = "Fullbright",
-    Desc = "Повышает яркость и отключает глобальные тени",
+    Desc = "loc:FULLBRIGHT_DESC",
     Flag = "fullbright",
     Value = miscCfg.fullbright,
     Callback = function(state)
@@ -1755,7 +1745,7 @@ ExtraUI.fullbright = MiscTab:Toggle({
 })
 
 ExtraUI.removeFog = MiscTab:Toggle({
-    Title = "Удалить туман",
+    Title = "loc:REMOVE_FOG",
     Flag = "removeFog",
     Value = miscCfg.removeFog,
     Callback = function(state)
@@ -1765,7 +1755,7 @@ ExtraUI.removeFog = MiscTab:Toggle({
 })
 
 ExtraUI.fov = MiscTab:Slider({
-    Title = "FOV камеры",
+    Title = "loc:CAMERA_FOV",
     Flag = "cameraFov",
     Step = 1,
     Value = { Min = 50, Max = 120, Default = miscCfg.fov },
@@ -1777,7 +1767,7 @@ ExtraUI.fov = MiscTab:Slider({
 
 ExtraUI.antiAfk = MiscTab:Toggle({
     Title = "Anti-AFK",
-    Desc = "Пробует отменять событие простоя через VirtualUser",
+    Desc = "loc:ANTI_AFK_DESC",
     Flag = "antiAfk",
     Value = miscCfg.antiAfk,
     Callback = function(state)
@@ -1787,7 +1777,7 @@ ExtraUI.antiAfk = MiscTab:Toggle({
 })
 
 ExtraUI.fpsCounter = MiscTab:Toggle({
-    Title = "Счётчик FPS",
+    Title = "loc:FPS_COUNTER",
     Flag = "fpsCounter",
     Value = miscCfg.fpsCounter,
     Callback = function(state)
@@ -1797,8 +1787,8 @@ ExtraUI.fpsCounter = MiscTab:Toggle({
 })
 
 ExtraUI.fpsCap = MiscTab:Slider({
-    Title = "Ограничитель FPS",
-    Desc = "Работает только при наличии setfpscap в экзекуторе",
+    Title = "loc:FPS_CAP",
+    Desc = "loc:FPS_CAP_DESC",
     Flag = "fpsCap",
     Step = 5,
     Value = { Min = 30, Max = 240, Default = miscCfg.fpsCap },
@@ -1812,8 +1802,8 @@ ExtraUI.fpsCap = MiscTab:Slider({
 
 local teleportCoords = "0, 10, 0"
 MiscTab:Input({
-    Title = "Координаты телепорта",
-    Desc = "Формат: X, Y, Z",
+    Title = "loc:TELEPORT_COORDINATES",
+    Desc = "loc:TELEPORT_COORDINATES_DESC",
     Value = teleportCoords,
     Placeholder = "0, 10, 0",
     Callback = function(value)
@@ -1822,46 +1812,30 @@ MiscTab:Input({
 })
 
 MiscTab:Button({
-    Title = "Телепорт по координатам",
+    Title = "loc:TELEPORT_TO_COORDINATES",
     Icon = "map-pin",
     Callback = function()
         teleportToCoordinates(teleportCoords)
     end,
 })
 
-MiscTab:Button({
-    Title = "Телепорт к ближайшей безопасной монете",
-    Icon = "coins",
-    Callback = teleportToNearestCoin,
-})
+
 
 MiscTab:Button({
-    Title = "Телепорт на безопасную точку",
-    Icon = "shield-check",
-    Callback = function()
-        local hrp = getHRP()
-        if not hrp then return end
-        if enabled then setEnabled(false) end
-        hrp.CFrame = CFrame.new(SAFE_POSITION)
-        stopMotion(hrp)
-    end,
-})
-
-MiscTab:Button({
-    Title = "Перезайти в игру",
+    Title = "loc:REJOIN",
     Icon = "log-in",
     Callback = rejoinServer,
 })
 
 MiscTab:Button({
-    Title = "Сменить сервер",
-    Desc = "Ищет свободный публичный сервер этого плейса",
+    Title = "loc:SERVER_HOP",
+    Desc = "loc:SERVER_HOP_DESC",
     Icon = "shuffle",
     Callback = hopServer,
 })
 
 MiscTab:Button({
-    Title = "Копировать ID игры",
+    Title = "loc:COPY_PLACE_ID",
     Icon = "copy",
     Callback = function()
         copyToClipboard(game.PlaceId, "PlaceId")
@@ -1869,7 +1843,7 @@ MiscTab:Button({
 })
 
 MiscTab:Button({
-    Title = "Копировать ID сервера",
+    Title = "loc:COPY_JOB_ID",
     Icon = "copy",
     Callback = function()
         copyToClipboard(game.JobId, "JobId")
@@ -1881,7 +1855,7 @@ MiscTab:Button({
 --==================================================
 
 local ConfigTab = Window:Tab({
-    Title = "Settings",
+    Title = "loc:SETTINGS_TAB",
     Icon = "settings",
 })
 
@@ -1898,7 +1872,7 @@ if #themeValues == 0 then
 end
 
 ConfigTab:Dropdown({
-    Title = "Тема оформления",
+    Title = "loc:THEME",
     Values = themeValues,
     Value = "Dark",
     Flag = "uiTheme",
@@ -1908,28 +1882,32 @@ ConfigTab:Dropdown({
 })
 
 ConfigTab:Dropdown({
-    Title = "Язык WindUI",
-    Desc = "Меняет встроенные подписи библиотеки; пользовательские надписи этого скрипта остаются на русском",
-    Values = { "ru", "en" },
-    Value = "ru",
+    Title = "loc:LANGUAGE",
+    Desc = "loc:LANGUAGE_DESC",
+    Values = { "English", "Русский" },
+    Value = "English",
     Flag = "uiLanguage",
     Callback = function(value)
-        pcall(function() WindUI:SetLanguage(value) end)
+        local languageCode = (value == "Русский") and "ru" or "en"
+        currentLanguage = languageCode
+        pcall(function()
+            WindUI:SetLanguage(languageCode)
+        end)
     end,
 })
 
 ConfigTab:Button({
-    Title = "Скопировать ссылку WindUI",
-    Desc = "Репозиторий библиотеки интерфейса",
+    Title = "loc:COPY_WINDUI",
+    Desc = "loc:COPY_WINDUI_DESC",
     Icon = "github",
     Callback = function()
-        copyToClipboard("https://github.com/Footagesus/WindUI", "Ссылка WindUI")
+        copyToClipboard("https://github.com/Footagesus/WindUI", "WindUI link")
     end,
 })
 
 ConfigTab:Button({
-    Title = "Информация об авторе",
-    Desc = "Показывает сведения, присутствующие в исходном файле",
+    Title = "loc:ABOUT_AUTHOR",
+    Desc = "loc:ABOUT_AUTHOR_DESC",
     Icon = "info",
     Callback = function()
         notify("Об авторе", "Автор Stalker Automation в исходном скрипте не указан. Интерфейс использует библиотеку WindUI от Footagesus.", 8)
@@ -1938,8 +1916,8 @@ ConfigTab:Button({
 
 pcall(function()
     ConfigTab:Keybind({
-        Title = "Клавиша показа / скрытия окна",
-        Desc = "По умолчанию RightControl",
+        Title = "loc:TOGGLE_KEY",
+        Desc = "loc:TOGGLE_KEY_DESC",
         Value = "RightControl",
         Flag = "windowToggleKey",
         Callback = function(value)
@@ -2037,23 +2015,10 @@ local function getConfig(name)
     return nil
 end
 
-local function applySafePos(pos)
-    if type(pos) == "table"
-        and type(pos.x) == "number"
-        and type(pos.y) == "number"
-        and type(pos.z) == "number" then
-
-        SAFE_POSITION = Vector3.new(pos.x, pos.y, pos.z)
-    end
-end
-
 local function resetDefaults()
-    cfg.useTimer = DEFAULTS.useTimer
-    cfg.interval = DEFAULTS.interval
     cfg.danger = DEFAULTS.danger
     cfg.hitbox = DEFAULTS.hitbox
     cfg.depth = DEFAULTS.depth
-    cfg.fleeToSafe = DEFAULTS.fleeToSafe
     playerCfg.walkSpeed = DEFAULTS.walkSpeed
     playerCfg.jumpPower = DEFAULTS.jumpPower
     playerCfg.flySpeed = DEFAULTS.flySpeed
@@ -2076,7 +2041,6 @@ local function resetDefaults()
     miscCfg.antiAfk = false
     miscCfg.fpsCounter = false
     miscCfg.fpsCap = DEFAULTS.fpsCap
-    SAFE_POSITION = DEFAULT_SAFE_POSITION
 
     playerCfg.fly = false
     stopFly()
@@ -2088,12 +2052,9 @@ local function resetDefaults()
     setAntiAfk(false)
     setFpsCounter(false)
 
-    setElement(UI.useTimer, DEFAULTS.useTimer)
-    setElement(UI.interval, DEFAULTS.interval)
     setElement(UI.danger, DEFAULTS.danger)
     setElement(UI.hitbox, DEFAULTS.hitbox)
     setElement(UI.depth, DEFAULTS.depth)
-    setElement(UI.fleeToSafe, DEFAULTS.fleeToSafe)
 
     setElement(ExtraUI.walkSpeed, DEFAULTS.walkSpeed)
     setElement(ExtraUI.jumpPower, DEFAULTS.jumpPower)
@@ -2130,7 +2091,7 @@ end
 -- выбор конфига
 local okDropdown, dropdownObj = pcall(function()
     return ConfigTab:Dropdown({
-        Title = "Выбор конфига",
+        Title = "loc:SELECT_CONFIG",
         Values = listConfigs(),
         Callback = function(value)
             if type(value) == "table" then
@@ -2153,8 +2114,8 @@ end
 -- имя нового конфига
 local okInput, inputObj = pcall(function()
     return ConfigTab:Input({
-        Title = "Имя нового конфига",
-        Placeholder = "латиницей, например farm1",
+        Title = "loc:NEW_CONFIG_NAME",
+        Placeholder = "e.g. farm1",
         Value = "",
         Callback = function(text)
             newConfigName = sanitizeName(text)
@@ -2171,8 +2132,8 @@ end
 ConfigTab:Space()
 
 ConfigTab:Button({
-    Title = "Сохранить конфиг",
-    Desc = "В выбранный конфиг или в новый, если введено имя",
+    Title = "loc:SAVE_CONFIG",
+    Desc = "loc:SAVE_CONFIG_DESC",
     Icon = "save",
     Callback = function()
         local name = (newConfigName ~= "") and newConfigName or selectedConfig
@@ -2180,11 +2141,6 @@ ConfigTab:Button({
         if not config then return end
 
         local ok, err = pcall(function()
-            config:Set("safePos", {
-                x = SAFE_POSITION.X,
-                y = SAFE_POSITION.Y,
-                z = SAFE_POSITION.Z,
-            })
             config:Save()
         end)
 
@@ -2201,8 +2157,8 @@ ConfigTab:Button({
 })
 
 ConfigTab:Button({
-    Title = "Загрузить конфиг",
-    Desc = "Применяет настройки из выбранного конфига",
+    Title = "loc:LOAD_CONFIG",
+    Desc = "loc:LOAD_CONFIG_DESC",
     Icon = "folder-open",
     Callback = function()
         local config = getConfig(selectedConfig)
@@ -2213,17 +2169,6 @@ ConfigTab:Button({
         end)
 
         if ok and res then
-            local pos = nil
-
-            pcall(function()
-                pos = config:Get("safePos")
-            end)
-
-            if type(pos) ~= "table" and type(res) == "table" then
-                pos = res.safePos
-            end
-
-            applySafePos(pos)
             notify("Config", "Загружено: " .. selectedConfig)
         else
             notify("Config", "Не удалось загрузить «" .. selectedConfig .. "»: " .. tostring(err or res))
@@ -2232,8 +2177,8 @@ ConfigTab:Button({
 })
 
 ConfigTab:Button({
-    Title = "Удалить конфиг",
-    Desc = "Удаляет выбранный конфиг",
+    Title = "loc:DELETE_CONFIG",
+    Desc = "loc:DELETE_CONFIG_DESC",
     Icon = "trash-2",
     Callback = function()
         if not ConfigManager then
@@ -2268,8 +2213,8 @@ ConfigTab:Button({
 ConfigTab:Space()
 
 ConfigTab:Button({
-    Title = "Сбросить настройки",
-    Desc = "Возвращает значения по умолчанию (Farm не затрагивается)",
+    Title = "loc:RESET_SETTINGS",
+    Desc = "loc:RESET_SETTINGS_DESC",
     Icon = "rotate-ccw",
     Callback = function()
         resetDefaults()
@@ -2280,10 +2225,10 @@ ConfigTab:Button({
 ConfigTab:Space()
 
 ConfigTab:Button({
-    Title = "Выгрузить скрипт",
-    Desc = "Выключает фарм, возвращает хитбоксы и закрывает окно",
+    Title = "loc:UNLOAD_SCRIPT",
+    Desc = "loc:UNLOAD_SCRIPT_DESC",
     Icon = "power",
     Callback = unload,
 })
 
-notify("Stalker Automation", "Хаб загружен: Main / Player / ESP / Misc / Settings")
+notify("Stalker Automation", "Hub loaded: Main / Player / ESP / Misc / Settings")
