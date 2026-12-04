@@ -27,11 +27,11 @@ end
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local UserInputService = game:GetService("UserInputService")
 local TeleportService = game:GetService("TeleportService")
 local Lighting = game:GetService("Lighting")
 local HttpService = game:GetService("HttpService")
-local VirtualUser = game:GetService("VirtualUser")
 
 local player = Players.LocalPlayer
 
@@ -104,7 +104,6 @@ local charConn = nil
 local flyVelocity = nil
 local flyGyro = nil
 local flyConnection = nil
-local antiAfkConnection = nil
 local fpsConnection = nil
 local fpsScreenGui = nil
 local fpsLabel = nil
@@ -652,19 +651,38 @@ local function restoreVisualSettings()
     originalFov = nil
 end
 
+-- The game's AFK state is controlled by its RoundRemote.
+-- Anti-AFK enabled -> send On = false (disable AFK).
+-- Anti-AFK disabled -> send On = true (restore AFK).
 local function setAntiAfk(state)
-    if antiAfkConnection then
-        pcall(function() antiAfkConnection:Disconnect() end)
-        antiAfkConnection = nil
-    end
+    miscCfg.antiAfk = state == true
 
-    if state then
-        antiAfkConnection = player.Idled:Connect(function()
-            pcall(function()
-                VirtualUser:CaptureController()
-                VirtualUser:ClickButton2(Vector2.new(0, 0))
-            end)
-        end)
+    local ok, err = pcall(function()
+        local source = ReplicatedStorage:WaitForChild("Source", 5)
+        if not source then error("ReplicatedStorage.Source was not found") end
+
+        local classes = source:WaitForChild("ReplicatedClasses", 5)
+        if not classes then error("ReplicatedClasses was not found") end
+
+        local round = classes:WaitForChild("Round", 5)
+        if not round then error("Round was not found") end
+
+        local remote = round:WaitForChild("RoundRemote", 5)
+        if not remote or not remote:IsA("RemoteEvent") then
+            error("RoundRemote is missing or is not a RemoteEvent")
+        end
+
+        remote:FireServer({
+            On = not miscCfg.antiAfk,
+            Kind = "AFK",
+        })
+    end)
+
+    if not ok then
+        warn("[Stalker Automation] Anti-AFK update failed:", err)
+        if notify then
+            notify("Anti-AFK", "Could not update the game's AFK state: " .. tostring(err), 6)
+        end
     end
 end
 
@@ -1197,7 +1215,8 @@ local LANGUAGE_TRANSLATIONS = {
         FULLBRIGHT_DESC = "Increases brightness and disables global shadows",
         REMOVE_FOG = "Remove fog",
         CAMERA_FOV = "Camera FOV",
-        ANTI_AFK_DESC = "Attempts to prevent idle detection through VirtualUser",
+        ANTI_AFK = "Anti-AFK",
+        ANTI_AFK_DESC = "When enabled, sends On = false to the game's AFK remote.",
         FPS_COUNTER = "FPS counter",
         FPS_CAP = "FPS limit",
         FPS_CAP_DESC = "Works only when setfpscap is available in the executor",
@@ -1274,7 +1293,8 @@ local LANGUAGE_TRANSLATIONS = {
         FULLBRIGHT_DESC = "Повышает яркость и отключает глобальные тени",
         REMOVE_FOG = "Удалить туман",
         CAMERA_FOV = "FOV камеры",
-        ANTI_AFK_DESC = "Пробует отменять событие простоя через VirtualUser",
+        ANTI_AFK = "Анти-AFK",
+        ANTI_AFK_DESC = "При включении отправляет On = false в AFK RemoteEvent игры.",
         FPS_COUNTER = "Счётчик FPS",
         FPS_CAP = "Ограничитель FPS",
         FPS_CAP_DESC = "Работает только при наличии setfpscap в экзекуторе",
@@ -1493,6 +1513,16 @@ Tab:Toggle({
     Value = false,
     Callback = function(state)
         setEnabled(state)
+    end,
+})
+
+UI.antiAfk = Tab:Toggle({
+    Title = "loc:ANTI_AFK",
+    Desc = "loc:ANTI_AFK_DESC",
+    Flag = "antiAfk",
+    Value = miscCfg.antiAfk,
+    Callback = function(state)
+        setAntiAfk(state)
     end,
 })
 
@@ -1774,17 +1804,6 @@ ExtraUI.fov = MiscTab:Slider({
     Callback = function(value)
         miscCfg.fov = tonumber(value) or 70
         setFov(miscCfg.fov)
-    end,
-})
-
-ExtraUI.antiAfk = MiscTab:Toggle({
-    Title = "Anti-AFK",
-    Desc = "loc:ANTI_AFK_DESC",
-    Flag = "antiAfk",
-    Value = miscCfg.antiAfk,
-    Callback = function(state)
-        miscCfg.antiAfk = state
-        setAntiAfk(state)
     end,
 })
 
@@ -2085,7 +2104,7 @@ local function resetDefaults()
     setElement(ExtraUI.fullbright, false)
     setElement(ExtraUI.removeFog, false)
     setElement(ExtraUI.fov, DEFAULTS.fov)
-    setElement(ExtraUI.antiAfk, false)
+    setElement(UI.antiAfk, false)
     setElement(ExtraUI.fpsCounter, false)
     setElement(ExtraUI.fpsCap, DEFAULTS.fpsCap)
     setElement(ExtraUI.espPlayerColor, Color3.fromRGB(80, 170, 255))
