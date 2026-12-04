@@ -2018,27 +2018,55 @@ setMurderAutoKill = function(state)
 
                                 local stillTargetCharacter, stillTargetRoot = getLivingInnocentTarget(target)
                                 if stillTargetCharacter and stillTargetRoot then
-                                    local ok, err = pcall(function()
-                                        killRemote:FireServer({
-                                            Kind = "Grab",
-                                            Press = true,
-                                            Dir = GRAB_DIRECTION,
-                                        })
-                                    end)
+                                    local completedGrabBurst = true
 
-                                    if ok then
-                                        remoteErrorNotified = false
-                                        -- Do not permanently mark a target as visited.
-                                        -- After this pass, the outer loop rescans living innocents
-                                        -- and starts another pass while the local player remains murderer.
-                                        task.wait(0.65)
-                                    else
-                                        warn("[Stalker Automation] Murder Auto Kill Grab failed:", err)
-                                        if not remoteErrorNotified then
-                                            notify(roleText("MURDER_AUTO_KILL"), roleText("MURDER_AUTO_REMOTE_ERROR") .. tostring(err), 5)
-                                            remoteErrorNotified = true
+                                    -- Send Grab five times for this target, with 0.5 seconds between calls.
+                                    -- Re-check the toggle and local role between attempts so the burst
+                                    -- stops promptly when Murder Auto Kill is disabled or the role changes.
+                                    for grabAttempt = 1, 5 do
+                                        if not alive or not murderAutoKillEnabled
+                                            or murderAutoKillGeneration ~= myGeneration then
+                                            completedGrabBurst = false
+                                            break
                                         end
-                                        task.wait(0.5)
+
+                                        local roleDuringGrab = getPlayerRoleCode(player)
+                                        if not isMurdererRole(roleDuringGrab) then
+                                            murderMovementPriority = false
+                                            completedGrabBurst = false
+                                            break
+                                        end
+
+                                        local ok, err = pcall(function()
+                                            killRemote:FireServer({
+                                                Kind = "Grab",
+                                                Press = true,
+                                                Dir = GRAB_DIRECTION,
+                                            })
+                                        end)
+
+                                        if not ok then
+                                            completedGrabBurst = false
+                                            warn("[Stalker Automation] Murder Auto Kill Grab failed:", err)
+                                            if not remoteErrorNotified then
+                                                notify(roleText("MURDER_AUTO_KILL"), roleText("MURDER_AUTO_REMOTE_ERROR") .. tostring(err), 5)
+                                                remoteErrorNotified = true
+                                            end
+                                            task.wait(0.5)
+                                            break
+                                        end
+
+                                        remoteErrorNotified = false
+                                        if grabAttempt < 5 then
+                                            task.wait(0.5)
+                                        end
+                                    end
+
+                                    if completedGrabBurst then
+                                        -- Do not permanently mark a target as visited.
+                                        -- The outer loop rescans living innocents and repeats while
+                                        -- the local player remains the murderer.
+                                        task.wait(0.1)
                                     end
                                 end
                             end
