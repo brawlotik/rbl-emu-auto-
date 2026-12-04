@@ -1179,6 +1179,16 @@ local LANGUAGE_TRANSLATIONS = {
         FARM_DESC = "Farm the nearest safe coin. If no safe coin is available and a stalker gets close, move away automatically.",
         DANGER_RADIUS = "Danger radius (studs)",
         COIN_DEPTH = "Offset below coin",
+        ROLE_DETECTOR = "Player role detector",
+        ROLE_DETECTOR_DESC = "Role estimate: a Health child inside the character marks an Innocent; no Health after the character has loaded marks a Suspected murderer.",
+        ROLE_LIST = "Detected players",
+        YOU_PREFIX = "You",
+        REFRESH_ROLES = "Refresh player roles",
+        ROLE_INNOCENT = "Innocent (Health object found)",
+        ROLE_SUSPECTED = "Suspected murderer (Health object missing)",
+        ROLE_LOADING = "Loading / unknown",
+        ROLE_DEAD = "Dead",
+        ROLE_CONFIRMED = "Murderer (StalkerBody found)",
         PLAYER_TAB = "Player",
         WALK_SPEED = "Walk speed",
         WALK_SPEED_DESC = "Local Humanoid.WalkSpeed setting",
@@ -1257,6 +1267,16 @@ local LANGUAGE_TRANSLATIONS = {
         FARM_DESC = "Фармит ближайшую безопасную монету. Если безопасных монет нет и сталкер приближается, автоматически уклоняется от него.",
         DANGER_RADIUS = "Радиус опасности (studs)",
         COIN_DEPTH = "Смещение под монетой",
+        ROLE_DETECTOR = "Определение роли игроков",
+        ROLE_DETECTOR_DESC = "Определение роли: объект Health внутри персонажа означает обычного игрока; отсутствие Health после загрузки отмечается как возможный убийца.",
+        ROLE_LIST = "Обнаруженные игроки",
+        YOU_PREFIX = "Вы",
+        REFRESH_ROLES = "Обновить роли игроков",
+        ROLE_INNOCENT = "Обычный игрок (объект Health найден)",
+        ROLE_SUSPECTED = "Возможный убийца (объект Health отсутствует)",
+        ROLE_LOADING = "Загрузка / неизвестно",
+        ROLE_DEAD = "Мёртв",
+        ROLE_CONFIRMED = "Убийца (обнаружен StalkerBody)",
         PLAYER_TAB = "Игрок",
         WALK_SPEED = "Скорость ходьбы",
         WALK_SPEED_DESC = "Локальная настройка Humanoid.WalkSpeed",
@@ -1545,6 +1565,122 @@ UI.depth = Tab:Slider({
     end,
 })
 
+--==================================================
+-- READ-ONLY PLAYER ROLE DETECTOR
+--==================================================
+-- Observed role marker supplied by the user:
+-- ordinary players have a direct child named "Health" in their character;
+-- the murderer has HumanoidRootPart too, but reportedly has no "Health" child.
+-- Require the character to finish loading before treating a missing Health as a role clue.
+
+local roleDropdown = nil
+local roleSeen = setmetatable({}, { __mode = "k" })
+local roleRefreshBusy = false
+
+local function roleText(key)
+    local lang = LANGUAGE_TRANSLATIONS[currentLanguage] or LANGUAGE_TRANSLATIONS.en
+    return lang[key] or LANGUAGE_TRANSLATIONS.en[key] or key
+end
+
+local function classifyPlayerRole(plr)
+    local character = plr.Character
+    if not character or not character.Parent then
+        roleSeen[plr] = nil
+        return roleText("ROLE_LOADING")
+    end
+
+    local now = os.clock()
+    local seen = roleSeen[plr]
+    if not seen or seen.character ~= character then
+        seen = { character = character, since = now }
+        roleSeen[plr] = seen
+    end
+
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    local root = character:FindFirstChild("HumanoidRootPart")
+    local healthMarker = character:FindFirstChild("Health")
+
+    -- Use the actual Humanoid health only to filter dead characters,
+    -- not to infer the role: the role marker is the separate "Health" child.
+    if humanoid and humanoid.Health <= 0 then
+        return roleText("ROLE_DEAD")
+    end
+
+    if character:FindFirstChild("StalkerBody", true) then
+        return roleText("ROLE_CONFIRMED")
+    end
+
+    -- Do not classify during character assembly or the short replication grace period.
+    if not humanoid or not root or now - seen.since < 2.5 then
+        return roleText("ROLE_LOADING")
+    end
+
+    if healthMarker then
+        if (healthMarker:IsA("NumberValue") or healthMarker:IsA("IntValue")) and healthMarker.Value <= 0 then
+            return roleText("ROLE_DEAD")
+        end
+        return roleText("ROLE_INNOCENT")
+    end
+
+    return roleText("ROLE_SUSPECTED")
+end
+
+local function refreshRoleList()
+    if roleRefreshBusy or not roleDropdown then return end
+    roleRefreshBusy = true
+
+    local ok, err = pcall(function()
+        local players = Players:GetPlayers()
+        table.sort(players, function(a, b)
+            return a.Name:lower() < b.Name:lower()
+        end)
+
+        local values = {}
+        for _, plr in ipairs(players) do
+            local prefix = (plr == player) and (roleText("YOU_PREFIX") .. ": ") or ""
+            table.insert(values, string.format("%s%s (@%s) — %s", prefix, plr.DisplayName, plr.Name, classifyPlayerRole(plr)))
+        end
+
+        if #values == 0 then
+            values = { roleText("ROLE_LOADING") }
+        end
+
+        roleDropdown:Refresh(values)
+    end)
+
+    roleRefreshBusy = false
+    if not ok then
+        warn("[Stalker Automation] Role detector update failed:", err)
+    end
+end
+
+roleDropdown = Tab:Dropdown({
+    Title = "loc:ROLE_DETECTOR",
+    Desc = "loc:ROLE_DETECTOR_DESC",
+    Values = { "Scanning players..." },
+    Callback = function() end,
+})
+
+Tab:Button({
+    Title = "loc:REFRESH_ROLES",
+    Icon = "refresh-cw",
+    Callback = refreshRoleList,
+})
+
+-- Keep the read-only role list current without sending any game remotes.
+task.spawn(function()
+    while alive do
+        refreshRoleList()
+        task.wait(1)
+    end
+end)
+
+connect(Players.PlayerAdded, function(plr)
+    roleSeen[plr] = nil
+end)
+connect(Players.PlayerRemoving, function(plr)
+    roleSeen[plr] = nil
+end)
 
 --==================================================
 -- PLAYER TAB
