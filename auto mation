@@ -86,6 +86,9 @@ local miscCfg = {
 local alive = true
 local enabled = false
 local selfStalker = false
+-- Murder Auto Kill gets temporary movement priority while the local player is the murderer.
+-- Farm remains enabled and resumes movement whenever the player is not the murderer.
+local murderMovementPriority = false
 
 local mode = "idle"      -- "coin" | "evade" | "idle"
 local currentCoin = nil
@@ -428,7 +431,7 @@ end)
 --==================================================
 
 connect(RunService.Heartbeat, function()
-    if not enabled or selfStalker then return end
+    if not enabled or selfStalker or murderMovementPriority then return end
 
     local hrp = getHRP()
     if not hrp then return end
@@ -454,7 +457,7 @@ connect(RunService.Heartbeat, function()
 end)
 
 connect(RunService.Stepped, function()
-    local farmNoclip = enabled and not selfStalker and mode == "coin"
+    local farmNoclip = enabled and not selfStalker and not murderMovementPriority and mode == "coin"
     if farmNoclip or playerCfg.noclip then
         applyNoclip()
     elseif next(originalCollisions) ~= nil then
@@ -1154,7 +1157,7 @@ setEnabled = function(value)
     evadeCFrame = nil
 
     -- возвращаем с подземной позиции на место, откуда начали
-    if hrp and homeCFrame and wasHidden then
+    if hrp and homeCFrame and wasHidden and not murderMovementPriority then
         hrp.CFrame = homeCFrame
         stopMotion(hrp)
     end
@@ -1186,11 +1189,11 @@ local LANGUAGE_TRANSLATIONS = {
         YOU_PREFIX = "You",
         REFRESH_ROLES = "Refresh player roles",
         MURDER_AUTO_KILL = "Murder Auto Kill",
-        MURDER_AUTO_KILL_DESC = "When you are the murderer, teleport to living innocents in sequence and send the Grab remote. Stops when your role changes or the round appears to end.",
+        MURDER_AUTO_KILL_DESC = "Stays enabled and checks your role continuously. When you are the murderer, it visits living innocents and sends Grab. Farm remains enabled and resumes movement when you are not the murderer.",
         MURDER_AUTO_STOP_ROLE = "Stopped: your character is no longer detected as the murderer.",
         MURDER_AUTO_STOP_ROUND = "Stopped: no living innocent targets remain; the round may have ended.",
-        MURDER_AUTO_REMOTE_MISSING = "Stopped: ReplicatedStorage.Remotes.Kill RemoteEvent was not found.",
-        MURDER_AUTO_REMOTE_ERROR = "Stopped: the Grab request failed: ",
+        MURDER_AUTO_REMOTE_MISSING = "ReplicatedStorage.Remotes.Kill is not available yet. The script will keep checking.",
+        MURDER_AUTO_REMOTE_ERROR = "The Grab request failed; the script will retry: ",
         MURDER_AUTO_STARTED = "Murder Auto Kill enabled.",
         MURDER_AUTO_STOPPED = "Murder Auto Kill disabled.",
         ROLE_INNOCENT = "Innocent (Health object found)",
@@ -1282,11 +1285,11 @@ local LANGUAGE_TRANSLATIONS = {
         YOU_PREFIX = "Вы",
         REFRESH_ROLES = "Обновить роли игроков",
         MURDER_AUTO_KILL = "Автоубийство за мардера",
-        MURDER_AUTO_KILL_DESC = "Если ты убийца, телепортируется к живым обычным игрокам по очереди и отправляет RemoteEvent Grab. Останавливается при смене роли или предполагаемом окончании раунда.",
+        MURDER_AUTO_KILL_DESC = "Остаётся включённым и постоянно проверяет твою роль. Когда ты убийца, по очереди телепортируется к живым обычным игрокам и отправляет Grab. Farm остаётся включённым и возобновляет движение, когда ты не убийца.",
         MURDER_AUTO_STOP_ROLE = "Остановлено: твой персонаж больше не определяется как убийца.",
         MURDER_AUTO_STOP_ROUND = "Остановлено: живых обычных игроков не осталось; возможно, раунд завершился.",
-        MURDER_AUTO_REMOTE_MISSING = "Остановлено: RemoteEvent ReplicatedStorage.Remotes.Kill не найден.",
-        MURDER_AUTO_REMOTE_ERROR = "Остановлено: ошибка вызова Grab: ",
+        MURDER_AUTO_REMOTE_MISSING = "ReplicatedStorage.Remotes.Kill пока недоступен. Скрипт продолжит проверку.",
+        MURDER_AUTO_REMOTE_ERROR = "Ошибка вызова Grab; скрипт попробует снова: ",
         MURDER_AUTO_STARTED = "Автоубийство включено.",
         MURDER_AUTO_STOPPED = "Автоубийство выключено.",
         ROLE_INNOCENT = "Обычный игрок (объект Health найден)",
@@ -1398,6 +1401,7 @@ local function unload()
     if stopMurderAutoKill then
         pcall(stopMurderAutoKill, nil, true)
     end
+    murderMovementPriority = false
     setEnabled(false)
     playerCfg.fly = false
     playerCfg.noclip = false
@@ -1781,6 +1785,7 @@ end
 stopMurderAutoKill = function(messageKey, silent)
     local wasEnabled = murderAutoKillEnabled
     murderAutoKillEnabled = false
+    murderMovementPriority = false
     murderAutoKillGeneration = murderAutoKillGeneration + 1
 
     if murderAutoKillToggle and murderAutoKillToggle.Set then
@@ -1802,127 +1807,123 @@ setMurderAutoKill = function(state)
     local myGeneration = murderAutoKillGeneration
     if state then
         murderAutoKillVisited = setmetatable({}, { __mode = "k" })
-    end
-
-    if not state then
+    else
+        murderMovementPriority = false
         notify(roleText("MURDER_AUTO_KILL"), roleText("MURDER_AUTO_STOPPED"), 3)
         return
     end
 
-    -- Farm also writes to the local CFrame every Heartbeat, so turn it off
-    -- before the Murder routine takes control of character positioning.
-    if enabled then
-        setEnabled(false)
-    end
-
+    -- Do not disable Farm. It keeps scanning coins in the background, but its
+    -- Heartbeat movement yields to Murder Auto Kill only while the local role is murderer.
     task.spawn(function()
-        local killRemote = nil
-        local remoteDeadline = os.clock() + 5
-        while alive and murderAutoKillEnabled and murderAutoKillGeneration == myGeneration and os.clock() < remoteDeadline do
-            killRemote = getKillRemote()
-            if killRemote then break end
-            task.wait(0.2)
-        end
-
-        if not killRemote then
-            if murderAutoKillEnabled and murderAutoKillGeneration == myGeneration then
-                stopMurderAutoKill("MURDER_AUTO_REMOTE_MISSING")
-            end
-            return
-        end
-
         notify(roleText("MURDER_AUTO_KILL"), roleText("MURDER_AUTO_STARTED"), 3)
-        local noTargetsSince = nil
-        local startingCharacter = player.Character
+
+        local remoteMissingNotified = false
+        local remoteErrorNotified = false
 
         while alive and murderAutoKillEnabled and murderAutoKillGeneration == myGeneration do
-            if player.Character ~= startingCharacter then
-                stopMurderAutoKill("MURDER_AUTO_STOP_ROUND")
-                break
-            end
-
             local ownRole = getPlayerRoleCode(player)
-            if ownRole == "loading" then
-                task.wait(0.25)
-            elseif not isMurdererRole(ownRole) then
-                stopMurderAutoKill("MURDER_AUTO_STOP_ROLE")
-                break
+            local iAmMurderer = isMurdererRole(ownRole)
+
+            -- This is the movement arbiter: Farm runs normally when innocent/loading;
+            -- Murder Auto Kill owns the character position while the murderer role is detected.
+            murderMovementPriority = iAmMurderer
+
+            if not iAmMurderer then
+                task.wait(0.3)
             else
                 local myCharacter = player.Character
                 local myRoot = myCharacter and myCharacter:FindFirstChild("HumanoidRootPart")
                 local myHumanoid = myCharacter and myCharacter:FindFirstChildOfClass("Humanoid")
+
                 if not myRoot or not myHumanoid or myHumanoid.Health <= 0 then
-                    stopMurderAutoKill("MURDER_AUTO_STOP_ROLE")
-                    break
-                end
-
-                local targets = findLivingInnocentTargets(myRoot.Position)
-                if #targets == 0 then
-                    if not noTargetsSince then noTargetsSince = os.clock() end
-                    if os.clock() - noTargetsSince >= 7 then
-                        stopMurderAutoKill("MURDER_AUTO_STOP_ROUND")
-                        break
-                    end
-                    task.wait(0.25)
+                    murderMovementPriority = false
+                    task.wait(0.3)
                 else
-                    noTargetsSince = nil
+                    local targets = findLivingInnocentTargets(myRoot.Position)
 
-                    for _, entry in ipairs(targets) do
-                        if not alive or not murderAutoKillEnabled or murderAutoKillGeneration ~= myGeneration then
-                            break
-                        end
-
-                        -- Re-check the local role before every target.
-                        if not isMurdererRole(getPlayerRoleCode(player)) then
-                            stopMurderAutoKill("MURDER_AUTO_STOP_ROLE")
-                            break
-                        end
-
-                        local target = entry.player
-                        local targetCharacter, targetRoot = getLivingInnocentTarget(target)
-                        local currentRoot = getHRP()
-                        if targetCharacter and targetRoot and currentRoot then
-                            -- Stand a short distance in front of the target instead of
-                            -- placing both character roots at exactly the same point.
-                            local destination = targetRoot.CFrame * CFrame.new(0, 0, 2.5)
-                            currentRoot.CFrame = CFrame.new(destination.Position, targetRoot.Position)
-                            stopMotion(currentRoot)
-                            task.wait(0.15)
-
-                            -- The target may have died/left or changed state during teleport.
-                            local stillTargetCharacter, stillTargetRoot = getLivingInnocentTarget(target)
-                            local latestRole = getPlayerRoleCode(player)
-                            if not isMurdererRole(latestRole) then
-                                stopMurderAutoKill("MURDER_AUTO_STOP_ROLE")
+                    if #targets == 0 then
+                        -- Keep monitoring. A new round/respawn may add fresh target characters.
+                        task.wait(0.4)
+                    else
+                        for _, entry in ipairs(targets) do
+                            if not alive or not murderAutoKillEnabled or murderAutoKillGeneration ~= myGeneration then
                                 break
                             end
 
-                            if stillTargetCharacter and stillTargetRoot then
-                                local ok, err = pcall(function()
-                                    killRemote:FireServer({
-                                        Kind = "Grab",
-                                        Press = true,
-                                        Dir = GRAB_DIRECTION,
-                                    })
-                                end)
+                            -- Re-check the local role immediately before each target.
+                            local latestRole = getPlayerRoleCode(player)
+                            if not isMurdererRole(latestRole) then
+                                murderMovementPriority = false
+                                break
+                            end
 
-                                if not ok then
-                                    warn("[Stalker Automation] Murder Auto Kill Grab failed:", err)
-                                    stopMurderAutoKill("MURDER_AUTO_REMOTE_ERROR")
+                            local target = entry.player
+                            local targetCharacter, targetRoot = getLivingInnocentTarget(target)
+                            local currentRoot = getHRP()
+
+                            if targetCharacter and targetRoot and currentRoot then
+                                local killRemote = getKillRemote()
+                                if not killRemote then
+                                    if not remoteMissingNotified then
+                                        notify(roleText("MURDER_AUTO_KILL"), roleText("MURDER_AUTO_REMOTE_MISSING"), 5)
+                                        remoteMissingNotified = true
+                                    end
+                                    task.wait(0.75)
+                                    break -- keep polling; do not teleport without the game RemoteEvent
+                                end
+
+                                remoteMissingNotified = false
+                                -- Stand a short distance in front of the target.
+                                local destination = targetRoot.CFrame * CFrame.new(0, 0, 2.5)
+                                currentRoot.CFrame = CFrame.new(destination.Position, targetRoot.Position)
+                                stopMotion(currentRoot)
+                                task.wait(0.15)
+
+                                -- Verify both the role and target again after moving.
+                                latestRole = getPlayerRoleCode(player)
+                                if not isMurdererRole(latestRole) then
+                                    murderMovementPriority = false
                                     break
                                 end
 
-                                -- Do not revisit the same character on the next pass.
-                                -- A respawn creates a different character and can be evaluated again.
-                                murderAutoKillVisited[target] = stillTargetCharacter
-                                task.wait(0.45)
+                                local stillTargetCharacter, stillTargetRoot = getLivingInnocentTarget(target)
+                                if stillTargetCharacter and stillTargetRoot then
+                                    local ok, err = pcall(function()
+                                        killRemote:FireServer({
+                                            Kind = "Grab",
+                                            Press = true,
+                                            Dir = GRAB_DIRECTION,
+                                        })
+                                    end)
+
+                                    if ok then
+                                        remoteErrorNotified = false
+                                        -- Mark this character once the Grab request was sent.
+                                        -- If the player respawns, their new character can be handled again.
+                                        murderAutoKillVisited[target] = stillTargetCharacter
+                                        task.wait(0.45)
+                                    else
+                                        warn("[Stalker Automation] Murder Auto Kill Grab failed:", err)
+                                        if not remoteErrorNotified then
+                                            notify(roleText("MURDER_AUTO_KILL"), roleText("MURDER_AUTO_REMOTE_ERROR") .. tostring(err), 5)
+                                            remoteErrorNotified = true
+                                        end
+                                        task.wait(0.5)
+                                    end
+                                end
                             end
                         end
-                    end
 
-                    task.wait(0.15)
+                        task.wait(0.1)
+                    end
                 end
             end
+        end
+
+        -- Release movement priority when the toggle is switched off or the hub unloads.
+        if murderAutoKillGeneration == myGeneration then
+            murderMovementPriority = false
         end
     end)
 end
