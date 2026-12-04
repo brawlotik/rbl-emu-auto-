@@ -1189,7 +1189,7 @@ local LANGUAGE_TRANSLATIONS = {
         YOU_PREFIX = "You",
         REFRESH_ROLES = "Refresh player roles",
         MURDER_AUTO_KILL = "Murder Auto Kill",
-        MURDER_AUTO_KILL_DESC = "Stays enabled and checks your role continuously. When you are the murderer, it visits living innocents and sends Grab. Farm remains enabled and resumes movement when you are not the murderer.",
+        MURDER_AUTO_KILL_DESC = "Stays enabled and checks your role continuously. While you are the murderer, it repeatedly cycles through living innocents and sends Grab again on each pass. Farm remains enabled and resumes movement when you are not the murderer.",
         MURDER_AUTO_STOP_ROLE = "Stopped: your character is no longer detected as the murderer.",
         MURDER_AUTO_STOP_ROUND = "Stopped: no living innocent targets remain; the round may have ended.",
         MURDER_AUTO_REMOTE_MISSING = "ReplicatedStorage.Remotes.Kill is not available yet. The script will keep checking.",
@@ -1285,7 +1285,7 @@ local LANGUAGE_TRANSLATIONS = {
         YOU_PREFIX = "Вы",
         REFRESH_ROLES = "Обновить роли игроков",
         MURDER_AUTO_KILL = "Автоубийство за мардера",
-        MURDER_AUTO_KILL_DESC = "Остаётся включённым и постоянно проверяет твою роль. Когда ты убийца, по очереди телепортируется к живым обычным игрокам и отправляет Grab. Farm остаётся включённым и возобновляет движение, когда ты не убийца.",
+        MURDER_AUTO_KILL_DESC = "Остаётся включённым и постоянно проверяет твою роль. Пока ты убийца, циклически проходит всех живых обычных игроков и повторяет Grab при каждом новом проходе. Farm остаётся включённым и возобновляет движение, когда ты не убийца.",
         MURDER_AUTO_STOP_ROLE = "Остановлено: твой персонаж больше не определяется как убийца.",
         MURDER_AUTO_STOP_ROUND = "Остановлено: живых обычных игроков не осталось; возможно, раунд завершился.",
         MURDER_AUTO_REMOTE_MISSING = "ReplicatedStorage.Remotes.Kill пока недоступен. Скрипт продолжит проверку.",
@@ -1723,7 +1723,6 @@ end)
 local murderAutoKillEnabled = false
 local murderAutoKillGeneration = 0
 local murderAutoKillToggle = nil
-local murderAutoKillVisited = setmetatable({}, { __mode = "k" })
 local GRAB_DIRECTION = Vector3.new(
     -0.20574650168418884,
     -0.28577449917793274,
@@ -1759,7 +1758,7 @@ local function findLivingInnocentTargets(fromPosition)
     local targets = {}
     for _, plr in ipairs(Players:GetPlayers()) do
         local character, root = getLivingInnocentTarget(plr)
-        if character and root and murderAutoKillVisited[plr] ~= character then
+        if character and root then
             table.insert(targets, {
                 player = plr,
                 distance = (root.Position - fromPosition).Magnitude,
@@ -1805,9 +1804,7 @@ setMurderAutoKill = function(state)
     murderAutoKillEnabled = state
     murderAutoKillGeneration = murderAutoKillGeneration + 1
     local myGeneration = murderAutoKillGeneration
-    if state then
-        murderAutoKillVisited = setmetatable({}, { __mode = "k" })
-    else
+    if not state then
         murderMovementPriority = false
         notify(roleText("MURDER_AUTO_KILL"), roleText("MURDER_AUTO_STOPPED"), 3)
         return
@@ -1899,10 +1896,10 @@ setMurderAutoKill = function(state)
 
                                     if ok then
                                         remoteErrorNotified = false
-                                        -- Mark this character once the Grab request was sent.
-                                        -- If the player respawns, their new character can be handled again.
-                                        murderAutoKillVisited[target] = stillTargetCharacter
-                                        task.wait(0.45)
+                                        -- Do not permanently mark a target as visited.
+                                        -- After this pass, the outer loop rescans living innocents
+                                        -- and starts another pass while the local player remains murderer.
+                                        task.wait(0.65)
                                     else
                                         warn("[Stalker Automation] Murder Auto Kill Grab failed:", err)
                                         if not remoteErrorNotified then
