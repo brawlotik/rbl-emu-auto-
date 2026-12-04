@@ -90,12 +90,18 @@ local selfStalker = false
 -- Farm remains enabled and resumes movement whenever the player is not the murderer.
 local murderMovementPriority = false
 
-local mode = "idle"      -- "coin" | "evade" | "idle"
+local mode = "idle"      -- "coin" | "seek" | "evade" | "idle"
 local currentCoin = nil
 local currentPart = nil
 local homeCFrame = nil   -- position before Farm was enabled
 local holdCFrame = nil   -- position to hold while waiting for a safe coin
 local evadeCFrame = nil  -- dynamically chosen escape position when no safe coin is available
+local seekPosition = nil -- cached coin position used to re-enter streamed map areas
+local seekStartedAt = 0
+local cachedCoinPositions = {}
+local cachedSeekTimes = {}
+local coinStreamRequestBusy = false
+local coinSeekCursor = 0
 local lastTouch = 0
 local originalCollisions = {}
 local charParts = {}
@@ -318,6 +324,8 @@ local function onCharacter(char)
     homeCFrame = nil
     holdCFrame = nil
     evadeCFrame = nil
+    seekPosition = nil
+    seekStartedAt = 0
 end
 
 if player.Character then
@@ -329,8 +337,91 @@ connect(player.CharacterAdded, onCharacter)
 -- COIN SELECTION (nearest safe coin, no timer)
 --==================================================
 
+-- StreamingEnabled may remove distant coin instances from the client. Keep their
+-- last known coordinates so Farm can return to the map instead of holding in the lobby.
+local function rememberCoinPosition(position)
+    if typeof(position) ~= "Vector3" then return end
+
+    for _, knownPosition in ipairs(cachedCoinPositions) do
+        if (knownPosition - position).Magnitude <= 7 then
+            return
+        end
+    end
+
+    table.insert(cachedCoinPositions, position)
+    if #cachedCoinPositions > 250 then
+        table.remove(cachedCoinPositions, 1)
+        table.clear(cachedSeekTimes)
+        coinSeekCursor = 0
+    end
+end
+
+local function findMapCoinsFolder()
+    -- Support both workspace.MapCoins and a MapCoins folder nested under the active map.
+    return workspace:FindFirstChild("MapCoins") or workspace:FindFirstChild("MapCoins", true)
+end
+
+local function cacheVisibleCoinPositions()
+    local mapCoins = findMapCoinsFolder()
+    if not mapCoins then return end
+
+    for _, coin in ipairs(mapCoins:GetChildren()) do
+        local part = getPart(coin)
+        if part then
+            rememberCoinPosition(getPosition(coin))
+        end
+    end
+end
+
+local function requestCoinStreaming(position)
+    if not workspace.StreamingEnabled or coinStreamRequestBusy then return end
+    coinStreamRequestBusy = true
+
+    task.spawn(function()
+        pcall(function()
+            player:RequestStreamAroundAsync(position, 0.75)
+        end)
+        coinStreamRequestBusy = false
+    end)
+end
+
+local function nextCachedCoinPosition(fromPos)
+    local now = os.clock()
+    local bestPosition, bestIndex, bestDistance = nil, nil, nil
+
+    -- Prefer a nearby safe cached point that has not just been tried.
+    for index, position in ipairs(cachedCoinPositions) do
+        local lastTried = cachedSeekTimes[index] or 0
+        if now - lastTried >= 3 and not isDangerous(position) then
+            local distance = (fromPos - position).Magnitude
+            if not bestDistance or distance < bestDistance then
+                bestPosition, bestIndex, bestDistance = position, index, distance
+            end
+        end
+    end
+
+    -- If every cached location was tried recently, start another pass.
+    if not bestPosition then
+        for index, position in ipairs(cachedCoinPositions) do
+            if not isDangerous(position) then
+                local distance = (fromPos - position).Magnitude
+                if not bestDistance or distance < bestDistance then
+                    bestPosition, bestIndex, bestDistance = position, index, distance
+                end
+            end
+        end
+    end
+
+    if bestPosition and bestIndex then
+        cachedSeekTimes[bestIndex] = now
+        coinSeekCursor = bestIndex
+    end
+
+    return bestPosition
+end
+
 local function pickCoin(fromPos)
-    local mapCoins = workspace:FindFirstChild("MapCoins")
+    local mapCoins = findMapCoinsFolder()
     if not mapCoins then return nil end
 
     local best, bestDist = nil, nil
@@ -338,6 +429,8 @@ local function pickCoin(fromPos)
         local part = getPart(coin)
         if part then
             local pos = getPosition(coin)
+            rememberCoinPosition(pos)
+
             if not isDangerous(pos) then
                 local distance = (fromPos - pos).Magnitude
                 if not bestDist or distance < bestDist then
@@ -377,30 +470,62 @@ local function decide()
         mode = "coin"
         holdCFrame = nil
         evadeCFrame = nil
+        seekPosition = nil
         return
     end
 
-    -- Если безопасных монет не осталось, не стоим на месте рядом с мардером:
-    -- выбираем точку с максимальным удалением от известных сталкеров.
+    -- First avoid a nearby stalker. Otherwise, when distant coins are not currently
+    -- streamed to the client, move to a remembered coin location and request streaming.
     local threatDistance = nearestStalkerDistance(hrp.Position)
     local evadeTrigger = math.max(cfg.danger * 4, 60)
 
     if threatDistance <= evadeTrigger then
-        -- Не пересчитываем точку каждый тик без необходимости; обновляем её,
-        -- когда угроза снова подходит близко.
         if previousMode ~= "evade" or threatDistance <= math.max(cfg.danger * 2, 25) or not evadeCFrame then
             evadeCFrame = CFrame.new(findEscapePosition(hrp.Position))
         end
         mode = "evade"
         holdCFrame = nil
+        seekPosition = nil
+    elseif workspace.StreamingEnabled and #cachedCoinPositions > 0 then
+        -- Do not stay frozen in the lobby when MapCoins is temporarily absent locally.
+        -- Recheck for real coin instances every Farm tick while rotating through known points.
+        if previousMode ~= "seek" or not seekPosition or os.clock() - seekStartedAt >= 1.8 then
+            seekPosition = nextCachedCoinPosition(hrp.Position)
+            seekStartedAt = os.clock()
+            if seekPosition then
+                requestCoinStreaming(seekPosition)
+            end
+        end
+
+        if seekPosition then
+            mode = "seek"
+            holdCFrame = nil
+            evadeCFrame = nil
+        else
+            mode = "idle"
+            seekPosition = nil
+            if previousMode ~= "idle" then
+                holdCFrame = hrp.CFrame
+            end
+        end
     else
         mode = "idle"
         evadeCFrame = nil
+        seekPosition = nil
         if previousMode ~= "idle" then
             holdCFrame = hrp.CFrame
         end
     end
 end
+
+-- Learn coin locations even while Farm is temporarily switched off, so they remain
+-- available if the next scan starts after the player has returned to the lobby.
+task.spawn(function()
+    while alive do
+        pcall(cacheVisibleCoinPositions)
+        task.wait(0.75)
+    end
+end)
 
 
 task.spawn(function()
@@ -445,6 +570,11 @@ connect(RunService.Heartbeat, function()
             firetouchinterest(hrp, currentPart, 0)
             firetouchinterest(hrp, currentPart, 1)
         end
+
+    elseif mode == "seek" and seekPosition then
+        -- Visit a cached coin location to bring its streamed instance back to the client.
+        hrp.CFrame = CFrame.new(seekPosition - Vector3.new(0, cfg.depth, 0))
+        stopMotion(hrp)
 
     elseif mode == "evade" and evadeCFrame then
         hrp.CFrame = evadeCFrame
@@ -1151,10 +1281,11 @@ setEnabled = function(value)
     end
 
     local hrp = getHRP()
-    local wasHidden = (mode == "coin" or mode == "idle" or mode == "evade")
+    local wasHidden = (mode == "coin" or mode == "seek" or mode == "idle" or mode == "evade")
 
     currentCoin, currentPart = nil, nil
     evadeCFrame = nil
+    seekPosition = nil
 
     -- возвращаем с подземной позиции на место, откуда начали
     if hrp and homeCFrame and wasHidden and not murderMovementPriority then
@@ -1166,6 +1297,7 @@ setEnabled = function(value)
     mode = "idle"
     homeCFrame = nil
     holdCFrame = nil
+    seekStartedAt = 0
 end
 
 --==================================================
@@ -1180,7 +1312,7 @@ local LANGUAGE_TRANSLATIONS = {
     en = {
         MAIN_TAB = "Main",
         FARM = "Farm",
-        FARM_DESC = "Farm the nearest safe coin. If no safe coin is available and a stalker gets close, move away automatically.",
+        FARM_DESC = "Farm the nearest safe coin. With StreamingEnabled, cached coin positions help return to the map if distant coins are temporarily unloaded.",
         DANGER_RADIUS = "Danger radius (studs)",
         COIN_DEPTH = "Offset below coin",
         ROLE_DETECTOR = "Player role detector",
@@ -1276,7 +1408,7 @@ local LANGUAGE_TRANSLATIONS = {
     ru = {
         MAIN_TAB = "Главная",
         FARM = "Фарм",
-        FARM_DESC = "Фармит ближайшую безопасную монету. Если безопасных монет нет и сталкер приближается, автоматически уклоняется от него.",
+        FARM_DESC = "Фармит ближайшую безопасную монету. При StreamingEnabled использует сохранённые координаты, чтобы вернуться на карту, если дальние монеты временно выгружены.",
         DANGER_RADIUS = "Радиус опасности (studs)",
         COIN_DEPTH = "Смещение под монетой",
         ROLE_DETECTOR = "Определение роли игроков",
