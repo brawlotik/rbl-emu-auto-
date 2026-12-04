@@ -120,6 +120,7 @@ local espLastRefresh = 0
 local notify
 local setEnabled
 local startFly
+local stopMurderAutoKill
 
 local function connect(signal, fn)
     local c = signal:Connect(fn)
@@ -1184,6 +1185,14 @@ local LANGUAGE_TRANSLATIONS = {
         ROLE_LIST = "Detected players",
         YOU_PREFIX = "You",
         REFRESH_ROLES = "Refresh player roles",
+        MURDER_AUTO_KILL = "Murder Auto Kill",
+        MURDER_AUTO_KILL_DESC = "When you are the murderer, teleport to living innocents in sequence and send the Grab remote. Stops when your role changes or the round appears to end.",
+        MURDER_AUTO_STOP_ROLE = "Stopped: your character is no longer detected as the murderer.",
+        MURDER_AUTO_STOP_ROUND = "Stopped: no living innocent targets remain; the round may have ended.",
+        MURDER_AUTO_REMOTE_MISSING = "Stopped: ReplicatedStorage.Remotes.Kill RemoteEvent was not found.",
+        MURDER_AUTO_REMOTE_ERROR = "Stopped: the Grab request failed: ",
+        MURDER_AUTO_STARTED = "Murder Auto Kill enabled.",
+        MURDER_AUTO_STOPPED = "Murder Auto Kill disabled.",
         ROLE_INNOCENT = "Innocent (Health object found)",
         ROLE_SUSPECTED = "Suspected murderer (Health object missing)",
         ROLE_LOADING = "Loading / unknown",
@@ -1272,6 +1281,14 @@ local LANGUAGE_TRANSLATIONS = {
         ROLE_LIST = "Обнаруженные игроки",
         YOU_PREFIX = "Вы",
         REFRESH_ROLES = "Обновить роли игроков",
+        MURDER_AUTO_KILL = "Автоубийство за мардера",
+        MURDER_AUTO_KILL_DESC = "Если ты убийца, телепортируется к живым обычным игрокам по очереди и отправляет RemoteEvent Grab. Останавливается при смене роли или предполагаемом окончании раунда.",
+        MURDER_AUTO_STOP_ROLE = "Остановлено: твой персонаж больше не определяется как убийца.",
+        MURDER_AUTO_STOP_ROUND = "Остановлено: живых обычных игроков не осталось; возможно, раунд завершился.",
+        MURDER_AUTO_REMOTE_MISSING = "Остановлено: RemoteEvent ReplicatedStorage.Remotes.Kill не найден.",
+        MURDER_AUTO_REMOTE_ERROR = "Остановлено: ошибка вызова Grab: ",
+        MURDER_AUTO_STARTED = "Автоубийство включено.",
+        MURDER_AUTO_STOPPED = "Автоубийство выключено.",
         ROLE_INNOCENT = "Обычный игрок (объект Health найден)",
         ROLE_SUSPECTED = "Возможный убийца (объект Health отсутствует)",
         ROLE_LOADING = "Загрузка / неизвестно",
@@ -1378,6 +1395,9 @@ local function unload()
     if not alive then return end
     alive = false
 
+    if stopMurderAutoKill then
+        pcall(stopMurderAutoKill, nil, true)
+    end
     setEnabled(false)
     playerCfg.fly = false
     playerCfg.noclip = false
@@ -1582,11 +1602,11 @@ local function roleText(key)
     return lang[key] or LANGUAGE_TRANSLATIONS.en[key] or key
 end
 
-local function classifyPlayerRole(plr)
+local function getPlayerRoleCode(plr)
     local character = plr.Character
     if not character or not character.Parent then
         roleSeen[plr] = nil
-        return roleText("ROLE_LOADING")
+        return "loading"
     end
 
     local now = os.clock()
@@ -1600,29 +1620,39 @@ local function classifyPlayerRole(plr)
     local root = character:FindFirstChild("HumanoidRootPart")
     local healthMarker = character:FindFirstChild("Health")
 
-    -- Use the actual Humanoid health only to filter dead characters,
-    -- not to infer the role: the role marker is the separate "Health" child.
     if humanoid and humanoid.Health <= 0 then
-        return roleText("ROLE_DEAD")
+        return "dead"
     end
 
     if character:FindFirstChild("StalkerBody", true) then
-        return roleText("ROLE_CONFIRMED")
+        return "murderer"
     end
 
-    -- Do not classify during character assembly or the short replication grace period.
+    -- HumanoidRootPart is required for both role detection and target positioning.
+    -- Wait for the character to finish replicating before interpreting missing Health.
     if not humanoid or not root or now - seen.since < 2.5 then
-        return roleText("ROLE_LOADING")
+        return "loading"
     end
 
     if healthMarker then
         if (healthMarker:IsA("NumberValue") or healthMarker:IsA("IntValue")) and healthMarker.Value <= 0 then
-            return roleText("ROLE_DEAD")
+            return "dead"
         end
-        return roleText("ROLE_INNOCENT")
+        return "innocent"
     end
 
-    return roleText("ROLE_SUSPECTED")
+    -- In this game, the user's observed marker is: regular players have Health;
+    -- the murderer has HumanoidRootPart but no Health child.
+    return "suspectedMurderer"
+end
+
+local function classifyPlayerRole(plr)
+    local code = getPlayerRoleCode(plr)
+    if code == "dead" then return roleText("ROLE_DEAD") end
+    if code == "murderer" then return roleText("ROLE_CONFIRMED") end
+    if code == "innocent" then return roleText("ROLE_INNOCENT") end
+    if code == "suspectedMurderer" then return roleText("ROLE_SUSPECTED") end
+    return roleText("ROLE_LOADING")
 end
 
 local function refreshRoleList()
@@ -1681,6 +1711,231 @@ end)
 connect(Players.PlayerRemoving, function(plr)
     roleSeen[plr] = nil
 end)
+
+--==================================================
+-- MURDER AUTO KILL (game-specific role marker + Grab remote)
+--==================================================
+
+local murderAutoKillEnabled = false
+local murderAutoKillGeneration = 0
+local murderAutoKillToggle = nil
+local murderAutoKillVisited = setmetatable({}, { __mode = "k" })
+local GRAB_DIRECTION = Vector3.new(
+    -0.20574650168418884,
+    -0.28577449917793274,
+    -0.93594950437545776
+)
+
+local function isMurdererRole(code)
+    return code == "murderer" or code == "suspectedMurderer"
+end
+
+local function getLivingInnocentTarget(plr)
+    if not plr or plr == player then return nil end
+    if getPlayerRoleCode(plr) ~= "innocent" then return nil end
+
+    local character = plr.Character
+    if not character or not character.Parent then return nil end
+
+    local root = character:FindFirstChild("HumanoidRootPart")
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    local healthMarker = character:FindFirstChild("Health")
+    if not root or not humanoid or humanoid.Health <= 0 or not healthMarker then
+        return nil
+    end
+
+    if (healthMarker:IsA("NumberValue") or healthMarker:IsA("IntValue")) and healthMarker.Value <= 0 then
+        return nil
+    end
+
+    return character, root, humanoid
+end
+
+local function findLivingInnocentTargets(fromPosition)
+    local targets = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        local character, root = getLivingInnocentTarget(plr)
+        if character and root and murderAutoKillVisited[plr] ~= character then
+            table.insert(targets, {
+                player = plr,
+                distance = (root.Position - fromPosition).Magnitude,
+            })
+        end
+    end
+
+    table.sort(targets, function(a, b)
+        return a.distance < b.distance
+    end)
+    return targets
+end
+
+local function getKillRemote()
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    local remote = remotes and remotes:FindFirstChild("Kill")
+    if remote and remote:IsA("RemoteEvent") then
+        return remote
+    end
+    return nil
+end
+
+stopMurderAutoKill = function(messageKey, silent)
+    local wasEnabled = murderAutoKillEnabled
+    murderAutoKillEnabled = false
+    murderAutoKillGeneration = murderAutoKillGeneration + 1
+
+    if murderAutoKillToggle and murderAutoKillToggle.Set then
+        pcall(function() murderAutoKillToggle:Set(false) end)
+    end
+
+    if wasEnabled and messageKey and not silent then
+        notify(roleText("MURDER_AUTO_KILL"), roleText(messageKey), 5)
+    end
+end
+
+local setMurderAutoKill
+setMurderAutoKill = function(state)
+    state = state == true
+    if state == murderAutoKillEnabled then return end
+
+    murderAutoKillEnabled = state
+    murderAutoKillGeneration = murderAutoKillGeneration + 1
+    local myGeneration = murderAutoKillGeneration
+    if state then
+        murderAutoKillVisited = setmetatable({}, { __mode = "k" })
+    end
+
+    if not state then
+        notify(roleText("MURDER_AUTO_KILL"), roleText("MURDER_AUTO_STOPPED"), 3)
+        return
+    end
+
+    -- Farm also writes to the local CFrame every Heartbeat, so turn it off
+    -- before the Murder routine takes control of character positioning.
+    if enabled then
+        setEnabled(false)
+    end
+
+    task.spawn(function()
+        local killRemote = nil
+        local remoteDeadline = os.clock() + 5
+        while alive and murderAutoKillEnabled and murderAutoKillGeneration == myGeneration and os.clock() < remoteDeadline do
+            killRemote = getKillRemote()
+            if killRemote then break end
+            task.wait(0.2)
+        end
+
+        if not killRemote then
+            if murderAutoKillEnabled and murderAutoKillGeneration == myGeneration then
+                stopMurderAutoKill("MURDER_AUTO_REMOTE_MISSING")
+            end
+            return
+        end
+
+        notify(roleText("MURDER_AUTO_KILL"), roleText("MURDER_AUTO_STARTED"), 3)
+        local noTargetsSince = nil
+        local startingCharacter = player.Character
+
+        while alive and murderAutoKillEnabled and murderAutoKillGeneration == myGeneration do
+            if player.Character ~= startingCharacter then
+                stopMurderAutoKill("MURDER_AUTO_STOP_ROUND")
+                break
+            end
+
+            local ownRole = getPlayerRoleCode(player)
+            if ownRole == "loading" then
+                task.wait(0.25)
+            elseif not isMurdererRole(ownRole) then
+                stopMurderAutoKill("MURDER_AUTO_STOP_ROLE")
+                break
+            else
+                local myCharacter = player.Character
+                local myRoot = myCharacter and myCharacter:FindFirstChild("HumanoidRootPart")
+                local myHumanoid = myCharacter and myCharacter:FindFirstChildOfClass("Humanoid")
+                if not myRoot or not myHumanoid or myHumanoid.Health <= 0 then
+                    stopMurderAutoKill("MURDER_AUTO_STOP_ROLE")
+                    break
+                end
+
+                local targets = findLivingInnocentTargets(myRoot.Position)
+                if #targets == 0 then
+                    if not noTargetsSince then noTargetsSince = os.clock() end
+                    if os.clock() - noTargetsSince >= 7 then
+                        stopMurderAutoKill("MURDER_AUTO_STOP_ROUND")
+                        break
+                    end
+                    task.wait(0.25)
+                else
+                    noTargetsSince = nil
+
+                    for _, entry in ipairs(targets) do
+                        if not alive or not murderAutoKillEnabled or murderAutoKillGeneration ~= myGeneration then
+                            break
+                        end
+
+                        -- Re-check the local role before every target.
+                        if not isMurdererRole(getPlayerRoleCode(player)) then
+                            stopMurderAutoKill("MURDER_AUTO_STOP_ROLE")
+                            break
+                        end
+
+                        local target = entry.player
+                        local targetCharacter, targetRoot = getLivingInnocentTarget(target)
+                        local currentRoot = getHRP()
+                        if targetCharacter and targetRoot and currentRoot then
+                            -- Stand a short distance in front of the target instead of
+                            -- placing both character roots at exactly the same point.
+                            local destination = targetRoot.CFrame * CFrame.new(0, 0, 2.5)
+                            currentRoot.CFrame = CFrame.new(destination.Position, targetRoot.Position)
+                            stopMotion(currentRoot)
+                            task.wait(0.15)
+
+                            -- The target may have died/left or changed state during teleport.
+                            local stillTargetCharacter, stillTargetRoot = getLivingInnocentTarget(target)
+                            local latestRole = getPlayerRoleCode(player)
+                            if not isMurdererRole(latestRole) then
+                                stopMurderAutoKill("MURDER_AUTO_STOP_ROLE")
+                                break
+                            end
+
+                            if stillTargetCharacter and stillTargetRoot then
+                                local ok, err = pcall(function()
+                                    killRemote:FireServer({
+                                        Kind = "Grab",
+                                        Press = true,
+                                        Dir = GRAB_DIRECTION,
+                                    })
+                                end)
+
+                                if not ok then
+                                    warn("[Stalker Automation] Murder Auto Kill Grab failed:", err)
+                                    stopMurderAutoKill("MURDER_AUTO_REMOTE_ERROR")
+                                    break
+                                end
+
+                                -- Do not revisit the same character on the next pass.
+                                -- A respawn creates a different character and can be evaluated again.
+                                murderAutoKillVisited[target] = stillTargetCharacter
+                                task.wait(0.45)
+                            end
+                        end
+                    end
+
+                    task.wait(0.15)
+                end
+            end
+        end
+    end)
+end
+
+UI.murderAutoKill = Tab:Toggle({
+    Title = "loc:MURDER_AUTO_KILL",
+    Desc = "loc:MURDER_AUTO_KILL_DESC",
+    Value = false,
+    Callback = function(state)
+        setMurderAutoKill(state)
+    end,
+})
+murderAutoKillToggle = UI.murderAutoKill
 
 --==================================================
 -- PLAYER TAB
@@ -2183,6 +2438,9 @@ local function getConfig(name)
 end
 
 local function resetDefaults()
+    if stopMurderAutoKill then
+        stopMurderAutoKill(nil, true)
+    end
     cfg.danger = DEFAULTS.danger
     cfg.depth = DEFAULTS.depth
     playerCfg.walkSpeed = DEFAULTS.walkSpeed
@@ -2241,6 +2499,7 @@ local function resetDefaults()
     setElement(ExtraUI.removeFog, false)
     setElement(ExtraUI.fov, DEFAULTS.fov)
     setElement(UI.antiAfk, false)
+    setElement(UI.murderAutoKill, false)
     setElement(ExtraUI.fpsCounter, false)
     setElement(ExtraUI.fpsCap, DEFAULTS.fpsCap)
     setElement(ExtraUI.espPlayerColor, Color3.fromRGB(80, 170, 255))
