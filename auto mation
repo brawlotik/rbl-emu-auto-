@@ -1322,11 +1322,13 @@ local LANGUAGE_TRANSLATIONS = {
         YOU_PREFIX = "You",
         REFRESH_ROLES = "Refresh player roles",
         MURDER_AUTO_KILL = "Murder Auto Kill",
-        MURDER_AUTO_KILL_DESC = "Continuously checks your role. While you are the murderer, it tweens to each living innocent and sends 15 Grab requests without delay, then rescans. Farm remains enabled and resumes movement when you are not the murderer.",
+        MURDER_AUTO_KILL_DESC = "Continuously checks your role. While you are the murderer, it tweens to each living innocent, sends 15 Grab requests and then 15 Attack requests without intentional delay, then rescans. Farm remains enabled and resumes movement when you are not the murderer.",
         MURDER_AUTO_STOP_ROLE = "Stopped: your character is no longer detected as the murderer.",
         MURDER_AUTO_STOP_ROUND = "Stopped: no living innocent targets remain; the round may have ended.",
         MURDER_AUTO_REMOTE_MISSING = "ReplicatedStorage.Remotes.Kill is not available yet. The script will keep checking.",
         MURDER_AUTO_REMOTE_ERROR = "The Grab request failed; the script will retry: ",
+        MURDER_AUTO_ATTACK_REMOTE_MISSING = "ReplicatedStorage.Remotes.MonsterPower is not available yet. The script will keep checking.",
+        MURDER_AUTO_ATTACK_REMOTE_ERROR = "The Attack request failed; the script will retry: ",
         MURDER_AUTO_STARTED = "Murder Auto Kill enabled.",
         MURDER_AUTO_STOPPED = "Murder Auto Kill disabled.",
         ROLE_INNOCENT = "Innocent (Health object found)",
@@ -1418,11 +1420,13 @@ local LANGUAGE_TRANSLATIONS = {
         YOU_PREFIX = "Вы",
         REFRESH_ROLES = "Обновить роли игроков",
         MURDER_AUTO_KILL = "Автоубийство за мардера",
-        MURDER_AUTO_KILL_DESC = "Постоянно проверяет твою роль. Пока ты убийца, плавно перемещается к каждому живому обычному игроку, отправляет 15 запросов Grab без задержки и заново сканирует цели. Farm остаётся включённым и возобновляет движение, когда ты не убийца.",
+        MURDER_AUTO_KILL_DESC = "Постоянно проверяет твою роль. Пока ты убийца, плавно перемещается к каждому живому обычному игроку, отправляет 15 запросов Grab, затем 15 запросов Attack без намеренной задержки и заново сканирует цели. Farm остаётся включённым и возобновляет движение, когда ты не убийца.",
         MURDER_AUTO_STOP_ROLE = "Остановлено: твой персонаж больше не определяется как убийца.",
         MURDER_AUTO_STOP_ROUND = "Остановлено: живых обычных игроков не осталось; возможно, раунд завершился.",
         MURDER_AUTO_REMOTE_MISSING = "ReplicatedStorage.Remotes.Kill пока недоступен. Скрипт продолжит проверку.",
         MURDER_AUTO_REMOTE_ERROR = "Ошибка вызова Grab; скрипт попробует снова: ",
+        MURDER_AUTO_ATTACK_REMOTE_MISSING = "ReplicatedStorage.Remotes.MonsterPower пока недоступен. Скрипт продолжит проверку.",
+        MURDER_AUTO_ATTACK_REMOTE_ERROR = "Ошибка вызова Attack; скрипт попробует снова: ",
         MURDER_AUTO_STARTED = "Автоубийство включено.",
         MURDER_AUTO_STOPPED = "Автоубийство выключено.",
         ROLE_INNOCENT = "Обычный игрок (объект Health найден)",
@@ -1914,6 +1918,15 @@ local function getKillRemote()
     return nil
 end
 
+local function getMonsterPowerRemote()
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    local remote = remotes and remotes:FindFirstChild("MonsterPower")
+    if remote and remote:IsA("RemoteEvent") then
+        return remote
+    end
+    return nil
+end
+
 -- Tween-based movement replaces the old instant CFrame teleport.
 -- The movement is cancelled if the toggle is disabled, the role changes,
 -- the local character respawns, or the selected target is no longer valid.
@@ -2021,6 +2034,8 @@ setMurderAutoKill = function(state)
 
         local remoteMissingNotified = false
         local remoteErrorNotified = false
+        local attackRemoteMissingNotified = false
+        local attackRemoteErrorNotified = false
 
         while alive and murderAutoKillEnabled and murderAutoKillGeneration == myGeneration do
             local ownRole = getPlayerRoleCode(player)
@@ -2127,9 +2142,64 @@ setMurderAutoKill = function(state)
                                         end
 
                                         if completedGrabBurst then
-                                            -- The outer loop rescans living innocents and repeats while
-                                            -- the local player remains the murderer.
-                                            task.wait(0.1)
+                                            -- The game's MonsterPower remote performs the follow-up attack.
+                                            -- Send the supplied Attack payload 15 times after the Grab burst.
+                                            local attackRemote = getMonsterPowerRemote()
+                                            if not attackRemote then
+                                                if not attackRemoteMissingNotified then
+                                                    notify(
+                                                        roleText("MURDER_AUTO_KILL"),
+                                                        roleText("MURDER_AUTO_ATTACK_REMOTE_MISSING"),
+                                                        5
+                                                    )
+                                                    attackRemoteMissingNotified = true
+                                                end
+                                            else
+                                                attackRemoteMissingNotified = false
+                                                local completedAttackBurst = true
+
+                                                for attackAttempt = 1, 15 do
+                                                    if not alive or not murderAutoKillEnabled
+                                                        or murderAutoKillGeneration ~= myGeneration then
+                                                        completedAttackBurst = false
+                                                        break
+                                                    end
+
+                                                    if not isMurdererRole(getPlayerRoleCode(player)) then
+                                                        murderMovementPriority = false
+                                                        completedAttackBurst = false
+                                                        break
+                                                    end
+
+                                                    local attackOk, attackErr = pcall(function()
+                                                        attackRemote:FireServer({
+                                                            Kind = "Attack",
+                                                        })
+                                                    end)
+
+                                                    if not attackOk then
+                                                        completedAttackBurst = false
+                                                        warn("[Stalker Automation] Murder Auto Kill Attack failed:", attackErr)
+                                                        if not attackRemoteErrorNotified then
+                                                            notify(
+                                                                roleText("MURDER_AUTO_KILL"),
+                                                                roleText("MURDER_AUTO_ATTACK_REMOTE_ERROR") .. tostring(attackErr),
+                                                                5
+                                                            )
+                                                            attackRemoteErrorNotified = true
+                                                        end
+                                                        break
+                                                    end
+
+                                                    attackRemoteErrorNotified = false
+                                                end
+
+                                                if completedAttackBurst then
+                                                    -- The outer loop rescans living innocents and repeats while
+                                                    -- the local player remains the murderer.
+                                                    task.wait(0.1)
+                                                end
+                                            end
                                         end
                                     end
                                 end
