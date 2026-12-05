@@ -1,5 +1,5 @@
 --==================================================
--- YOUTUBE: THESMILEY (WindUI)
+-- YOUTUBE: THESMILEY
 --==================================================
 -- Main: Farm, Anti-AFK, and Murder Auto Kill.
 -- Если библиотека не загрузилась, замени LIB_URL.
@@ -14,12 +14,12 @@ elseif env.StalkerAutomationUnload then
     pcall(env.StalkerAutomationUnload)
 end
 
-local okLib, WindUI = pcall(function()
+local okLib, UIFramework = pcall(function()
     return loadstring(game:HttpGet(LIB_URL))()
 end)
 
-if not okLib or not WindUI then
-    warn("[YouTube: TheSmiley] WindUI не загрузился, проверь LIB_URL:", WindUI)
+if not okLib or not UIFramework then
+    warn("[YouTube: TheSmiley] Не удалось загрузить интерфейсную библиотеку. Проверь LIB_URL:", UIFramework)
     return
 end
 
@@ -827,7 +827,7 @@ local function setFpsCounter(state)
         if not fpsScreenGui then
             local playerGui = player:FindFirstChildOfClass("PlayerGui") or player:WaitForChild("PlayerGui")
             fpsScreenGui = Instance.new("ScreenGui")
-            fpsScreenGui.Name = "StalkerFPSCounter"
+            fpsScreenGui.Name = "MurderFPSCounter"
             fpsScreenGui.ResetOnSpawn = false
             fpsScreenGui.Parent = playerGui
 
@@ -1031,7 +1031,7 @@ local function refreshEspTargets()
                 and not (player.Character and stalkerPart:IsDescendantOf(player.Character)) then
                 present[stalkerPart] = {
                     kind = "stalker",
-                    name = "Stalker",
+                    name = "Murderer",
                 }
             end
         end
@@ -1339,7 +1339,7 @@ local LANGUAGE_TRANSLATIONS = {
         RESPAWN_DESC = "Requests the character to load again",
         ESP_TAB = "ESP",
         ESP_PLAYERS = "Players",
-        ESP_STALKERS = "Stalkers",
+        ESP_STALKERS = "Murderers",
         ESP_COINS = "Coins",
         ESP_BOXES = "Boxes and outlines",
         ESP_BOXES_DESC = "Highlight outline plus 2D box when Drawing is available",
@@ -1351,7 +1351,7 @@ local LANGUAGE_TRANSLATIONS = {
         ESP_TEAM_CHECK_DESC = "Do not highlight players on your team",
         ESP_MAX_DISTANCE = "ESP max distance",
         ESP_PLAYER_COLOR = "Player color",
-        ESP_STALKER_COLOR = "Stalker color",
+        ESP_STALKER_COLOR = "Murderer color",
         ESP_COIN_COLOR = "Coin color",
         MISC_TAB = "Misc",
         FULLBRIGHT_DESC = "Increases brightness and disables global shadows",
@@ -1373,8 +1373,6 @@ local LANGUAGE_TRANSLATIONS = {
         THEME = "Theme",
         LANGUAGE = "Language",
         LANGUAGE_DESC = "Changes all YouTube: TheSmiley interface labels.",
-        COPY_WINDUI = "Copy WindUI link",
-        COPY_WINDUI_DESC = "WindUI library repository",
         ABOUT_AUTHOR = "About the author",
         ABOUT_AUTHOR_DESC = "Shows the author information available in the source file",
         TOGGLE_KEY = "Show / hide window key",
@@ -1420,7 +1418,7 @@ local LANGUAGE_TRANSLATIONS = {
         RESPAWN_DESC = "Запрашивает повторную загрузку персонажа",
         ESP_TAB = "ESP",
         ESP_PLAYERS = "Игроки",
-        ESP_STALKERS = "Сталкеры",
+        ESP_STALKERS = "Мардеры",
         ESP_COINS = "Монеты",
         ESP_BOXES = "Рамки и контуры",
         ESP_BOXES_DESC = "Контур Highlight и 2D-рамка при наличии Drawing",
@@ -1432,7 +1430,7 @@ local LANGUAGE_TRANSLATIONS = {
         ESP_TEAM_CHECK_DESC = "Не подсвечивать игроков своей команды",
         ESP_MAX_DISTANCE = "Максимальная дистанция ESP",
         ESP_PLAYER_COLOR = "Цвет игроков",
-        ESP_STALKER_COLOR = "Цвет сталкеров",
+        ESP_STALKER_COLOR = "Цвет мардера",
         ESP_COIN_COLOR = "Цвет монет",
         MISC_TAB = "Разное",
         FULLBRIGHT_DESC = "Повышает яркость и отключает глобальные тени",
@@ -1454,8 +1452,6 @@ local LANGUAGE_TRANSLATIONS = {
         THEME = "Тема оформления",
         LANGUAGE = "Язык",
         LANGUAGE_DESC = "Меняет язык всех надписей интерфейса YouTube: TheSmiley.",
-        COPY_WINDUI = "Скопировать ссылку WindUI",
-        COPY_WINDUI_DESC = "Репозиторий библиотеки WindUI",
         ABOUT_AUTHOR = "Информация об авторе",
         ABOUT_AUTHOR_DESC = "Показывает сведения об авторе, присутствующие в исходном файле",
         TOGGLE_KEY = "Клавиша показа / скрытия окна",
@@ -1476,16 +1472,16 @@ local LANGUAGE_TRANSLATIONS = {
 }
 
 pcall(function()
-    WindUI:Localization({
+    UIFramework:Localization({
         Enabled = true,
         Prefix = "loc:",
         DefaultLanguage = "en",
         Translations = LANGUAGE_TRANSLATIONS,
     })
-    WindUI:SetLanguage("en")
+    UIFramework:SetLanguage("en")
 end)
 
-local Window = WindUI:CreateWindow({
+local Window = UIFramework:CreateWindow({
     Title = "YouTube: TheSmiley",
     Icon = "star",
     Theme = "Dark",
@@ -1494,7 +1490,7 @@ local Window = WindUI:CreateWindow({
 })
 
 if not Window then
-    warn("[YouTube: TheSmiley] окно не создано (возможно, WindUI уже открыт)")
+    warn("[YouTube: TheSmiley] Не удалось создать окно интерфейса.")
     return
 end
 
@@ -1579,7 +1575,7 @@ local NOTICE_TRANSLATIONS = {
         ["Игра не разрешила локальный LoadCharacter: "] = "The game blocked local LoadCharacter: ",
         ["Функция setfpscap недоступна в этом экзекуторе"] = "setfpscap is not available in this executor",
         ["Об авторе"] = "About the author",
-        ["Название хаба: YouTube: TheSmiley. Интерфейс использует библиотеку WindUI от Footagesus."] = "Hub name: YouTube: TheSmiley. The interface uses Footagesus' WindUI library.",
+        ["Название хаба: YouTube: TheSmiley."] = "Hub name: YouTube: TheSmiley.",
         ["ConfigManager недоступен: нужен writefile в экзекуторе"] = "ConfigManager is unavailable: this executor must support writefile",
         ["Не удалось открыть конфиг: "] = "Could not open config: ",
         ["Сохранено: "] = "Saved: ",
@@ -1603,7 +1599,7 @@ local NOTICE_TRANSLATIONS = {
         ["The game blocked local LoadCharacter: "] = "Игра не разрешила локальный LoadCharacter: ",
         ["setfpscap is not available in this executor"] = "Функция setfpscap недоступна в этом экзекуторе",
         ["About the author"] = "Об авторе",
-        ["Hub name: YouTube: TheSmiley. The interface uses Footagesus' WindUI library."] = "Название хаба: YouTube: TheSmiley. Интерфейс использует библиотеку WindUI от Footagesus.",
+        ["Hub name: YouTube: TheSmiley."] = "Название хаба: YouTube: TheSmiley.",
         ["ConfigManager is unavailable: this executor must support writefile"] = "ConfigManager недоступен: нужен writefile в экзекуторе",
         ["Could not open config: "] = "Не удалось открыть конфиг: ",
         ["Saved: "] = "Сохранено: ",
@@ -1640,7 +1636,7 @@ end
 
 notify = function(title, content, duration)
     pcall(function()
-        WindUI:Notify({
+        UIFramework:Notify({
             Title = translateNotice(title),
             Content = translateNotice(content),
             Duration = duration or 4,
@@ -2479,7 +2475,7 @@ local ConfigTab = Window:Tab({
 -- Внешний вид и горячая клавиша окна
 local themeValues = {}
 pcall(function()
-    for themeName in pairs(WindUI:GetThemes()) do
+    for themeName in pairs(UIFramework:GetThemes()) do
         table.insert(themeValues, themeName)
     end
 end)
@@ -2494,7 +2490,7 @@ ConfigTab:Dropdown({
     Value = "Dark",
     Flag = "uiTheme",
     Callback = function(value)
-        pcall(function() WindUI:SetTheme(value) end)
+        pcall(function() UIFramework:SetTheme(value) end)
     end,
 })
 
@@ -2508,26 +2504,19 @@ ConfigTab:Dropdown({
         local languageCode = (value == "Русский") and "ru" or "en"
         currentLanguage = languageCode
         pcall(function()
-            WindUI:SetLanguage(languageCode)
+            UIFramework:SetLanguage(languageCode)
         end)
     end,
 })
 
-ConfigTab:Button({
-    Title = "loc:COPY_WINDUI",
-    Desc = "loc:COPY_WINDUI_DESC",
-    Icon = "github",
-    Callback = function()
-        copyToClipboard("https://github.com/Footagesus/WindUI", "WindUI link")
-    end,
-})
+
 
 ConfigTab:Button({
     Title = "loc:ABOUT_AUTHOR",
     Desc = "loc:ABOUT_AUTHOR_DESC",
     Icon = "info",
     Callback = function()
-        notify("Об авторе", "Название хаба: YouTube: TheSmiley. Интерфейс использует библиотеку WindUI от Footagesus.", 8)
+        notify("Об авторе", "Название хаба: YouTube: TheSmiley.", 8)
     end,
 })
 
@@ -2619,7 +2608,7 @@ local function getConfig(name)
         return obj
     end
 
-    -- Совместимость со старыми сборками WindUI
+    -- Совместимость со старыми сборками интерфейса
     local legacyOk, legacyObj = pcall(function()
         return ConfigManager:Config(name)
     end)
@@ -2785,7 +2774,7 @@ ConfigTab:Button({
         end)
 
         if ok and res then
-            -- WindUI applies each flagged element through its Set/Select/Update parser.
+            -- The interface library applies flagged elements through its Set/Select/Update parser.
             -- Farm and Murder Auto Kill are intentionally included: loading a config
             -- restores their saved on/off state as well as ordinary sliders and toggles.
             notify("Config", "Загружено: " .. selectedConfig)
