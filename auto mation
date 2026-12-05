@@ -1,14 +1,16 @@
 --==================================================
--- STALKER AUTOMATION (WindUI)
+-- YOUTUBE: THESMILEY (WindUI)
 --==================================================
--- Farm: stay under the nearest safe coin until it disappears or becomes dangerous.
+-- Main: Farm, Anti-AFK, and Murder Auto Kill.
 -- Если библиотека не загрузилась, замени LIB_URL.
 
 local LIB_URL = "https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"
 
 -- повторный запуск: выгружаем старую копию
 local env = (getgenv and getgenv()) or _G
-if env.StalkerAutomationUnload then
+if env.YouTubeTheSmileyUnload then
+    pcall(env.YouTubeTheSmileyUnload)
+elseif env.StalkerAutomationUnload then
     pcall(env.StalkerAutomationUnload)
 end
 
@@ -17,7 +19,7 @@ local okLib, WindUI = pcall(function()
 end)
 
 if not okLib or not WindUI then
-    warn("[Stalker Automation] WindUI не загрузился, проверь LIB_URL:", WindUI)
+    warn("[YouTube: TheSmiley] WindUI не загрузился, проверь LIB_URL:", WindUI)
     return
 end
 
@@ -541,7 +543,7 @@ task.spawn(function()
             else
                 local ok, err = pcall(decide)
                 if not ok then
-                    warn("[Stalker Automation]", err)
+                    warn("[YouTube: TheSmiley]", err)
                 end
             end
         end
@@ -658,7 +660,7 @@ startFly = function()
     end
 
     local velocity = Instance.new("BodyVelocity")
-    velocity.Name = "StalkerFlyVelocity"
+    velocity.Name = "TheSmileyFlyVelocity"
     velocity.MaxForce = Vector3.new(1e9, 1e9, 1e9)
     velocity.P = 1e5
     velocity.Velocity = Vector3.zero
@@ -666,7 +668,7 @@ startFly = function()
     flyVelocity = velocity
 
     local gyro = Instance.new("BodyGyro")
-    gyro.Name = "StalkerFlyGyro"
+    gyro.Name = "TheSmileyFlyGyro"
     gyro.MaxTorque = Vector3.new(1e9, 1e9, 1e9)
     gyro.P = 1e5
     gyro.CFrame = workspace.CurrentCamera.CFrame
@@ -813,7 +815,7 @@ local function setAntiAfk(state)
     end)
 
     if not ok then
-        warn("[Stalker Automation] Anti-AFK update failed:", err)
+        warn("[YouTube: TheSmiley] Anti-AFK update failed:", err)
         if notify then
             notify("Anti-AFK", "Could not update the game's AFK state: " .. tostring(err), 6)
         end
@@ -874,7 +876,7 @@ local function applyFpsCap(value)
     if type(setfpscap) == "function" then
         local ok, err = pcall(setfpscap, value)
         if not ok then
-            warn("[Stalker Automation] setfpscap:", err)
+            warn("[YouTube: TheSmiley] setfpscap:", err)
         end
         return ok
     end
@@ -917,13 +919,13 @@ end
 local function createEspEntry(target, meta)
     if not espHighlightFolder then
         espHighlightFolder = Instance.new("Folder")
-        espHighlightFolder.Name = "StalkerESP_Highlights"
+        espHighlightFolder.Name = "TheSmileyESP_Highlights"
         espHighlightFolder.Parent = workspace
     end
     if not espGuiFolder then
         local playerGui = player:FindFirstChildOfClass("PlayerGui") or player:WaitForChild("PlayerGui")
         espGuiFolder = Instance.new("Folder")
-        espGuiFolder.Name = "StalkerESP_Guis"
+        espGuiFolder.Name = "TheSmileyESP_Guis"
         espGuiFolder.Parent = playerGui
     end
 
@@ -931,7 +933,7 @@ local function createEspEntry(target, meta)
     if not part then return nil end
 
     local highlight = Instance.new("Highlight")
-    highlight.Name = "StalkerESPHighlight"
+    highlight.Name = "TheSmileyESPHighlight"
     highlight.Adornee = target
     highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
     highlight.FillTransparency = 0.88
@@ -939,7 +941,7 @@ local function createEspEntry(target, meta)
     highlight.Parent = espHighlightFolder
 
     local billboard = Instance.new("BillboardGui")
-    billboard.Name = "StalkerESPLabel"
+    billboard.Name = "TheSmileyESPLabel"
     billboard.Adornee = part
     billboard.Size = UDim2.fromOffset(150, 34)
     billboard.StudsOffset = Vector3.new(0, 3, 0)
@@ -1312,16 +1314,7 @@ local LANGUAGE_TRANSLATIONS = {
     en = {
         MAIN_TAB = "Main",
         FARM = "Farm",
-        FARM_DESC = "Farm the nearest safe coin. With StreamingEnabled, cached coin positions help return to the map if distant coins are temporarily unloaded.",
-        DANGER_RADIUS = "Danger radius (studs)",
-        COIN_DEPTH = "Offset below coin",
-        ROLE_DETECTOR = "Player role detector",
-        ROLE_DETECTOR_DESC = "Role estimate: a Health child inside the character marks an Innocent; no Health after the character has loaded marks a Suspected murderer.",
-        ROLE_LIST = "Detected players",
-        YOU_PREFIX = "You",
-        REFRESH_ROLES = "Refresh player roles",
         MURDER_AUTO_KILL = "Murder Auto Kill",
-        MURDER_AUTO_KILL_DESC = "Continuously checks your role. While you are the murderer, it teleports to each living innocent, sends 5 Grab requests and then 15 Attack requests without intentional delay, then rescans. Farm remains enabled and resumes movement when you are not the murderer.",
         MURDER_AUTO_STOP_ROLE = "Stopped: your character is no longer detected as the murderer.",
         MURDER_AUTO_STOP_ROUND = "Stopped: no living innocent targets remain; the round may have ended.",
         MURDER_AUTO_REMOTE_MISSING = "ReplicatedStorage.Remotes.Kill is not available yet. The script will keep checking.",
@@ -1330,11 +1323,6 @@ local LANGUAGE_TRANSLATIONS = {
         MURDER_AUTO_ATTACK_REMOTE_ERROR = "The Attack request failed; the script will retry: ",
         MURDER_AUTO_STARTED = "Murder Auto Kill enabled.",
         MURDER_AUTO_STOPPED = "Murder Auto Kill disabled.",
-        ROLE_INNOCENT = "Innocent (Health object found)",
-        ROLE_SUSPECTED = "Suspected murderer (Health object missing)",
-        ROLE_LOADING = "Loading / unknown",
-        ROLE_DEAD = "Dead",
-        ROLE_CONFIRMED = "Murderer (StalkerBody found)",
         PLAYER_TAB = "Player",
         WALK_SPEED = "Walk speed",
         WALK_SPEED_DESC = "Local Humanoid.WalkSpeed setting",
@@ -1349,8 +1337,6 @@ local LANGUAGE_TRANSLATIONS = {
         RESET_CHARACTER_DESC = "Sets the current Humanoid health to 0",
         RESPAWN = "Respawn",
         RESPAWN_DESC = "Requests the character to load again",
-        GODMODE = "Protection / God Mode",
-        GODMODE_DESC = "Not available: the game server controls health and damage",
         ESP_TAB = "ESP",
         ESP_PLAYERS = "Players",
         ESP_STALKERS = "Stalkers",
@@ -1372,7 +1358,6 @@ local LANGUAGE_TRANSLATIONS = {
         REMOVE_FOG = "Remove fog",
         CAMERA_FOV = "Camera FOV",
         ANTI_AFK = "Anti-AFK",
-        ANTI_AFK_DESC = "When enabled, sends On = false to the game's AFK remote.",
         FPS_COUNTER = "FPS counter",
         FPS_CAP = "FPS limit",
         FPS_CAP_DESC = "Works only when setfpscap is available in the executor",
@@ -1387,7 +1372,7 @@ local LANGUAGE_TRANSLATIONS = {
         SETTINGS_TAB = "Settings",
         THEME = "Theme",
         LANGUAGE = "Language",
-        LANGUAGE_DESC = "Changes all Stalker Automation interface labels.",
+        LANGUAGE_DESC = "Changes all YouTube: TheSmiley interface labels.",
         COPY_WINDUI = "Copy WindUI link",
         COPY_WINDUI_DESC = "WindUI library repository",
         ABOUT_AUTHOR = "About the author",
@@ -1410,16 +1395,7 @@ local LANGUAGE_TRANSLATIONS = {
     ru = {
         MAIN_TAB = "Главная",
         FARM = "Фарм",
-        FARM_DESC = "Фармит ближайшую безопасную монету. При StreamingEnabled использует сохранённые координаты, чтобы вернуться на карту, если дальние монеты временно выгружены.",
-        DANGER_RADIUS = "Радиус опасности (studs)",
-        COIN_DEPTH = "Смещение под монетой",
-        ROLE_DETECTOR = "Определение роли игроков",
-        ROLE_DETECTOR_DESC = "Определение роли: объект Health внутри персонажа означает обычного игрока; отсутствие Health после загрузки отмечается как возможный убийца.",
-        ROLE_LIST = "Обнаруженные игроки",
-        YOU_PREFIX = "Вы",
-        REFRESH_ROLES = "Обновить роли игроков",
         MURDER_AUTO_KILL = "Автоубийство за мардера",
-        MURDER_AUTO_KILL_DESC = "Постоянно проверяет твою роль. Пока ты убийца, телепортируется к каждому живому обычному игроку, отправляет 5 запросов Grab, затем 15 запросов Attack без намеренной задержки и заново сканирует цели. Farm остаётся включённым и возобновляет движение, когда ты не убийца.",
         MURDER_AUTO_STOP_ROLE = "Остановлено: твой персонаж больше не определяется как убийца.",
         MURDER_AUTO_STOP_ROUND = "Остановлено: живых обычных игроков не осталось; возможно, раунд завершился.",
         MURDER_AUTO_REMOTE_MISSING = "ReplicatedStorage.Remotes.Kill пока недоступен. Скрипт продолжит проверку.",
@@ -1428,11 +1404,6 @@ local LANGUAGE_TRANSLATIONS = {
         MURDER_AUTO_ATTACK_REMOTE_ERROR = "Ошибка вызова Attack; скрипт попробует снова: ",
         MURDER_AUTO_STARTED = "Автоубийство включено.",
         MURDER_AUTO_STOPPED = "Автоубийство выключено.",
-        ROLE_INNOCENT = "Обычный игрок (объект Health найден)",
-        ROLE_SUSPECTED = "Возможный убийца (объект Health отсутствует)",
-        ROLE_LOADING = "Загрузка / неизвестно",
-        ROLE_DEAD = "Мёртв",
-        ROLE_CONFIRMED = "Убийца (обнаружен StalkerBody)",
         PLAYER_TAB = "Игрок",
         WALK_SPEED = "Скорость ходьбы",
         WALK_SPEED_DESC = "Локальная настройка Humanoid.WalkSpeed",
@@ -1447,8 +1418,6 @@ local LANGUAGE_TRANSLATIONS = {
         RESET_CHARACTER_DESC = "Устанавливает здоровье текущего Humanoid в 0",
         RESPAWN = "Респавн",
         RESPAWN_DESC = "Запрашивает повторную загрузку персонажа",
-        GODMODE = "Защита / бессмертие",
-        GODMODE_DESC = "Недоступно: здоровье и урон контролирует сервер игры",
         ESP_TAB = "ESP",
         ESP_PLAYERS = "Игроки",
         ESP_STALKERS = "Сталкеры",
@@ -1470,7 +1439,6 @@ local LANGUAGE_TRANSLATIONS = {
         REMOVE_FOG = "Удалить туман",
         CAMERA_FOV = "FOV камеры",
         ANTI_AFK = "Анти-AFK",
-        ANTI_AFK_DESC = "При включении отправляет On = false в AFK RemoteEvent игры.",
         FPS_COUNTER = "Счётчик FPS",
         FPS_CAP = "Ограничитель FPS",
         FPS_CAP_DESC = "Работает только при наличии setfpscap в экзекуторе",
@@ -1485,7 +1453,7 @@ local LANGUAGE_TRANSLATIONS = {
         SETTINGS_TAB = "Настройки",
         THEME = "Тема оформления",
         LANGUAGE = "Язык",
-        LANGUAGE_DESC = "Меняет язык всех надписей интерфейса Stalker Automation.",
+        LANGUAGE_DESC = "Меняет язык всех надписей интерфейса YouTube: TheSmiley.",
         COPY_WINDUI = "Скопировать ссылку WindUI",
         COPY_WINDUI_DESC = "Репозиторий библиотеки WindUI",
         ABOUT_AUTHOR = "Информация об авторе",
@@ -1518,7 +1486,7 @@ pcall(function()
 end)
 
 local Window = WindUI:CreateWindow({
-    Title = "Stalker Automation",
+    Title = "YouTube: TheSmiley",
     Icon = "star",
     Theme = "Dark",
     Folder = "StalkerAutomation",
@@ -1526,7 +1494,7 @@ local Window = WindUI:CreateWindow({
 })
 
 if not Window then
-    warn("[Stalker Automation] окно не создано (возможно, WindUI уже открыт)")
+    warn("[YouTube: TheSmiley] окно не создано (возможно, WindUI уже открыт)")
     return
 end
 
@@ -1573,10 +1541,12 @@ local function unload()
 
     pcall(function() Window:Destroy() end)
 
-    env.StalkerAutomationUnload = nil
+    env.YouTubeTheSmileyUnload = nil
+    env.StalkerAutomationUnload = nil -- compatibility with older builds
 end
 
-env.StalkerAutomationUnload = unload
+env.YouTubeTheSmileyUnload = unload
+env.StalkerAutomationUnload = unload -- compatibility with older builds
 
 --==================================================
 -- MAIN TAB
@@ -1607,11 +1577,9 @@ local NOTICE_TRANSLATIONS = {
         ["Смена сервера"] = "Server hop",
         ["Респавн"] = "Respawn",
         ["Игра не разрешила локальный LoadCharacter: "] = "The game blocked local LoadCharacter: ",
-        ["Защита"] = "Protection",
-        ["Локальный скрипт не может гарантировать бессмертие. Нужна поддержка сервера игры."] = "A local script cannot guarantee invulnerability; server support is required.",
         ["Функция setfpscap недоступна в этом экзекуторе"] = "setfpscap is not available in this executor",
         ["Об авторе"] = "About the author",
-        ["Автор Stalker Automation в исходном скрипте не указан. Интерфейс использует библиотеку WindUI от Footagesus."] = "The original script does not identify its author. The interface uses Footagesus' WindUI library.",
+        ["Название хаба: YouTube: TheSmiley. Интерфейс использует библиотеку WindUI от Footagesus."] = "Hub name: YouTube: TheSmiley. The interface uses Footagesus' WindUI library.",
         ["ConfigManager недоступен: нужен writefile в экзекуторе"] = "ConfigManager is unavailable: this executor must support writefile",
         ["Не удалось открыть конфиг: "] = "Could not open config: ",
         ["Сохранено: "] = "Saved: ",
@@ -1633,11 +1601,9 @@ local NOTICE_TRANSLATIONS = {
         ["Rejoin"] = "Перезаход",
         ["Server hop"] = "Смена сервера",
         ["The game blocked local LoadCharacter: "] = "Игра не разрешила локальный LoadCharacter: ",
-        ["Protection"] = "Защита",
-        ["A local script cannot guarantee invulnerability; server support is required."] = "Локальный скрипт не может гарантировать бессмертие. Нужна поддержка сервера игры.",
         ["setfpscap is not available in this executor"] = "Функция setfpscap недоступна в этом экзекуторе",
         ["About the author"] = "Об авторе",
-        ["The original script does not identify its author. The interface uses Footagesus' WindUI library."] = "Автор Stalker Automation в исходном скрипте не указан. Интерфейс использует библиотеку WindUI от Footagesus.",
+        ["Hub name: YouTube: TheSmiley. The interface uses Footagesus' WindUI library."] = "Название хаба: YouTube: TheSmiley. Интерфейс использует библиотеку WindUI от Footagesus.",
         ["ConfigManager is unavailable: this executor must support writefile"] = "ConfigManager недоступен: нужен writefile в экзекуторе",
         ["Could not open config: "] = "Не удалось открыть конфиг: ",
         ["Saved: "] = "Сохранено: ",
@@ -1689,7 +1655,7 @@ local Tab = Window:Tab({
 
 Tab:Toggle({
     Title = "loc:FARM",
-    Desc = "loc:FARM_DESC",
+    Flag = "farmEnabled",
     Value = false,
     Callback = function(state)
         setEnabled(state)
@@ -1698,7 +1664,6 @@ Tab:Toggle({
 
 UI.antiAfk = Tab:Toggle({
     Title = "loc:ANTI_AFK",
-    Desc = "loc:ANTI_AFK_DESC",
     Flag = "antiAfk",
     Value = miscCfg.antiAfk,
     Callback = function(state)
@@ -1706,36 +1671,16 @@ UI.antiAfk = Tab:Toggle({
     end,
 })
 
-UI.danger = Tab:Slider({
-    Title = "loc:DANGER_RADIUS",
-    Step = 1,
-    Value = { Min = 10, Max = 100, Default = cfg.danger },
-    Callback = function(value)
-        cfg.danger = tonumber(value) or cfg.danger
-    end,
-})
-
-
-UI.depth = Tab:Slider({
-    Title = "loc:COIN_DEPTH",
-    Step = 1,
-    Value = { Min = 2, Max = 15, Default = cfg.depth },
-    Callback = function(value)
-        cfg.depth = tonumber(value) or cfg.depth
-    end,
-})
-
 --==================================================
--- READ-ONLY PLAYER ROLE DETECTOR
+-- INTERNAL ROLE CHECK FOR MURDER AUTO KILL
+-- Not shown as a separate control in the hub.
 --==================================================
 -- Observed role marker supplied by the user:
 -- ordinary players have a direct child named "Health" in their character;
 -- the murderer has HumanoidRootPart too, but reportedly has no "Health" child.
 -- Require the character to finish loading before treating a missing Health as a role clue.
 
-local roleDropdown = nil
 local roleSeen = setmetatable({}, { __mode = "k" })
-local roleRefreshBusy = false
 
 local function roleText(key)
     local lang = LANGUAGE_TRANSLATIONS[currentLanguage] or LANGUAGE_TRANSLATIONS.en
@@ -1785,72 +1730,6 @@ local function getPlayerRoleCode(plr)
     -- the murderer has HumanoidRootPart but no Health child.
     return "suspectedMurderer"
 end
-
-local function classifyPlayerRole(plr)
-    local code = getPlayerRoleCode(plr)
-    if code == "dead" then return roleText("ROLE_DEAD") end
-    if code == "murderer" then return roleText("ROLE_CONFIRMED") end
-    if code == "innocent" then return roleText("ROLE_INNOCENT") end
-    if code == "suspectedMurderer" then return roleText("ROLE_SUSPECTED") end
-    return roleText("ROLE_LOADING")
-end
-
-local function refreshRoleList()
-    if roleRefreshBusy or not roleDropdown then return end
-    roleRefreshBusy = true
-
-    local ok, err = pcall(function()
-        local players = Players:GetPlayers()
-        table.sort(players, function(a, b)
-            return a.Name:lower() < b.Name:lower()
-        end)
-
-        local values = {}
-        for _, plr in ipairs(players) do
-            local prefix = (plr == player) and (roleText("YOU_PREFIX") .. ": ") or ""
-            table.insert(values, string.format("%s%s (@%s) — %s", prefix, plr.DisplayName, plr.Name, classifyPlayerRole(plr)))
-        end
-
-        if #values == 0 then
-            values = { roleText("ROLE_LOADING") }
-        end
-
-        roleDropdown:Refresh(values)
-    end)
-
-    roleRefreshBusy = false
-    if not ok then
-        warn("[Stalker Automation] Role detector update failed:", err)
-    end
-end
-
-roleDropdown = Tab:Dropdown({
-    Title = "loc:ROLE_DETECTOR",
-    Desc = "loc:ROLE_DETECTOR_DESC",
-    Values = { "Scanning players..." },
-    Callback = function() end,
-})
-
-Tab:Button({
-    Title = "loc:REFRESH_ROLES",
-    Icon = "refresh-cw",
-    Callback = refreshRoleList,
-})
-
--- Keep the read-only role list current without sending any game remotes.
-task.spawn(function()
-    while alive do
-        refreshRoleList()
-        task.wait(1)
-    end
-end)
-
-connect(Players.PlayerAdded, function(plr)
-    roleSeen[plr] = nil
-end)
-connect(Players.PlayerRemoving, function(plr)
-    roleSeen[plr] = nil
-end)
 
 --==================================================
 -- MURDER AUTO KILL (game-specific role marker + Grab remote)
@@ -1974,7 +1853,7 @@ local function expandTargetHitbox(root)
     end)
 
     if not ok then
-        warn("[Stalker Automation] Target hitbox expansion failed:", err)
+        warn("[YouTube: TheSmiley] Target hitbox expansion failed:", err)
         restoreTargetHitbox()
         return false
     end
@@ -2018,7 +1897,7 @@ local function teleportToTarget(targetPlayer, generation)
     end)
 
     if not ok then
-        warn("[Stalker Automation] Murder Auto Kill teleport failed:", err)
+        warn("[YouTube: TheSmiley] Murder Auto Kill teleport failed:", err)
         return false
     end
 
@@ -2160,7 +2039,7 @@ setMurderAutoKill = function(state)
 
                                             if not ok then
                                                 completedGrabBurst = false
-                                                warn("[Stalker Automation] Murder Auto Kill Grab failed:", err)
+                                                warn("[YouTube: TheSmiley] Murder Auto Kill Grab failed:", err)
                                                 if not remoteErrorNotified then
                                                     notify(roleText("MURDER_AUTO_KILL"), roleText("MURDER_AUTO_REMOTE_ERROR") .. tostring(err), 5)
                                                     remoteErrorNotified = true
@@ -2209,7 +2088,7 @@ setMurderAutoKill = function(state)
 
                                                     if not attackOk then
                                                         completedAttackBurst = false
-                                                        warn("[Stalker Automation] Murder Auto Kill Attack failed:", attackErr)
+                                                        warn("[YouTube: TheSmiley] Murder Auto Kill Attack failed:", attackErr)
                                                         if not attackRemoteErrorNotified then
                                                             notify(
                                                                 roleText("MURDER_AUTO_KILL"),
@@ -2254,7 +2133,7 @@ end
 
 UI.murderAutoKill = Tab:Toggle({
     Title = "loc:MURDER_AUTO_KILL",
-    Desc = "loc:MURDER_AUTO_KILL_DESC",
+    Flag = "murderAutoKillEnabled",
     Value = false,
     Callback = function(state)
         setMurderAutoKill(state)
@@ -2365,16 +2244,6 @@ PlayerTab:Button({
         if not ok then
             notify("Респавн", "Игра не разрешила локальный LoadCharacter: " .. tostring(err))
         end
-    end,
-})
-
-PlayerTab:Space()
-PlayerTab:Button({
-    Title = "loc:GODMODE",
-    Desc = "loc:GODMODE_DESC",
-    Icon = "shield-alert",
-    Callback = function()
-        notify("Защита", "Локальный скрипт не может гарантировать бессмертие. Нужна поддержка сервера игры.", 7)
     end,
 })
 
@@ -2551,6 +2420,7 @@ local teleportCoords = "0, 10, 0"
 MiscTab:Input({
     Title = "loc:TELEPORT_COORDINATES",
     Desc = "loc:TELEPORT_COORDINATES_DESC",
+    Flag = "teleportCoordinates",
     Value = teleportCoords,
     Placeholder = "0, 10, 0",
     Callback = function(value)
@@ -2657,7 +2527,7 @@ ConfigTab:Button({
     Desc = "loc:ABOUT_AUTHOR_DESC",
     Icon = "info",
     Callback = function()
-        notify("Об авторе", "Автор Stalker Automation в исходном скрипте не указан. Интерфейс использует библиотеку WindUI от Footagesus.", 8)
+        notify("Об авторе", "Название хаба: YouTube: TheSmiley. Интерфейс использует библиотеку WindUI от Footagesus.", 8)
     end,
 })
 
@@ -2854,7 +2724,7 @@ end)
 if okDropdown then
     configDropdown = dropdownObj
 else
-    warn("[Stalker Automation] не удалось создать список конфигов:", dropdownObj)
+    warn("[YouTube: TheSmiley] не удалось создать список конфигов:", dropdownObj)
 end
 
 -- имя нового конфига
@@ -2872,7 +2742,7 @@ end)
 if okInput then
     nameInput = inputObj
 else
-    warn("[Stalker Automation] не удалось создать поле имени:", inputObj)
+    warn("[YouTube: TheSmiley] не удалось создать поле имени:", inputObj)
 end
 
 ConfigTab:Space()
@@ -2886,18 +2756,18 @@ ConfigTab:Button({
         local config = getConfig(name)
         if not config then return end
 
-        local ok, err = pcall(function()
-            config:Save()
+        local ok, result = pcall(function()
+            return config:Save()
         end)
 
-        if ok then
+        if ok and result then
             selectedConfig = name
             newConfigName = ""
             setElement(nameInput, "")
             refreshDropdown(name)
             notify("Config", "Сохранено: " .. name)
         else
-            notify("Config", "Не удалось сохранить: " .. tostring(err))
+            notify("Config", "Не удалось сохранить: " .. tostring(result))
         end
     end,
 })
@@ -2915,6 +2785,9 @@ ConfigTab:Button({
         end)
 
         if ok and res then
+            -- WindUI applies each flagged element through its Set/Select/Update parser.
+            -- Farm and Murder Auto Kill are intentionally included: loading a config
+            -- restores their saved on/off state as well as ordinary sliders and toggles.
             notify("Config", "Загружено: " .. selectedConfig)
         else
             notify("Config", "Не удалось загрузить «" .. selectedConfig .. "»: " .. tostring(err or res))
@@ -2977,4 +2850,4 @@ ConfigTab:Button({
     Callback = unload,
 })
 
-notify("Stalker Automation", "Hub loaded: Main / Player / ESP / Misc / Settings")
+notify("YouTube: TheSmiley", "Hub loaded: Main / Player / ESP / Misc / Settings")
