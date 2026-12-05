@@ -1321,7 +1321,7 @@ local LANGUAGE_TRANSLATIONS = {
         YOU_PREFIX = "You",
         REFRESH_ROLES = "Refresh player roles",
         MURDER_AUTO_KILL = "Murder Auto Kill",
-        MURDER_AUTO_KILL_DESC = "Continuously checks your role. While you are the murderer, it teleports to each living innocent, sends 15 Grab requests and then 15 Attack requests without intentional delay, then rescans. Farm remains enabled and resumes movement when you are not the murderer.",
+        MURDER_AUTO_KILL_DESC = "Continuously checks your role. While you are the murderer, it teleports to each living innocent, sends 5 Grab requests and then 15 Attack requests without intentional delay, then rescans. Farm remains enabled and resumes movement when you are not the murderer.",
         MURDER_AUTO_STOP_ROLE = "Stopped: your character is no longer detected as the murderer.",
         MURDER_AUTO_STOP_ROUND = "Stopped: no living innocent targets remain; the round may have ended.",
         MURDER_AUTO_REMOTE_MISSING = "ReplicatedStorage.Remotes.Kill is not available yet. The script will keep checking.",
@@ -1419,7 +1419,7 @@ local LANGUAGE_TRANSLATIONS = {
         YOU_PREFIX = "Вы",
         REFRESH_ROLES = "Обновить роли игроков",
         MURDER_AUTO_KILL = "Автоубийство за мардера",
-        MURDER_AUTO_KILL_DESC = "Постоянно проверяет твою роль. Пока ты убийца, телепортируется к каждому живому обычному игроку, отправляет 15 запросов Grab, затем 15 запросов Attack без намеренной задержки и заново сканирует цели. Farm остаётся включённым и возобновляет движение, когда ты не убийца.",
+        MURDER_AUTO_KILL_DESC = "Постоянно проверяет твою роль. Пока ты убийца, телепортируется к каждому живому обычному игроку, отправляет 5 запросов Grab, затем 15 запросов Attack без намеренной задержки и заново сканирует цели. Farm остаётся включённым и возобновляет движение, когда ты не убийца.",
         MURDER_AUTO_STOP_ROLE = "Остановлено: твой персонаж больше не определяется как убийца.",
         MURDER_AUTO_STOP_ROUND = "Остановлено: живых обычных игроков не осталось; возможно, раунд завершился.",
         MURDER_AUTO_REMOTE_MISSING = "ReplicatedStorage.Remotes.Kill пока недоступен. Скрипт продолжит проверку.",
@@ -1926,6 +1926,62 @@ local function getMonsterPowerRemote()
     return nil
 end
 
+-- Enlarge the selected target's root part locally while the interaction runs.
+-- The original properties are restored after the Grab/Attack sequence and on stop/unload.
+-- NOTE: client-side size changes do not change the server's authoritative hitbox.
+local MURDER_TARGET_HITBOX_SIZE = Vector3.new(18, 18, 18)
+local activeTargetHitboxRoot = nil
+local originalTargetHitboxProperties = nil
+
+local function restoreTargetHitbox()
+    local root = activeTargetHitboxRoot
+    local original = originalTargetHitboxProperties
+    activeTargetHitboxRoot = nil
+    originalTargetHitboxProperties = nil
+
+    if not root or not original then
+        return
+    end
+
+    pcall(function()
+        if root.Parent then
+            root.Size = original.Size
+            root.CanTouch = original.CanTouch
+            root.CanQuery = original.CanQuery
+        end
+    end)
+end
+
+local function expandTargetHitbox(root)
+    if not root or not root:IsA("BasePart") or not root.Parent then
+        return false
+    end
+
+    if activeTargetHitboxRoot ~= root then
+        restoreTargetHitbox()
+        activeTargetHitboxRoot = root
+        originalTargetHitboxProperties = {
+            Size = root.Size,
+            CanTouch = root.CanTouch,
+            CanQuery = root.CanQuery,
+        }
+    end
+
+    local ok, err = pcall(function()
+        root.Size = MURDER_TARGET_HITBOX_SIZE
+        root.CanTouch = true
+        root.CanQuery = true
+    end)
+
+    if not ok then
+        warn("[Stalker Automation] Target hitbox expansion failed:", err)
+        restoreTargetHitbox()
+        return false
+    end
+
+    return true
+end
+
 -- Instant CFrame teleport to the selected target.
 -- Re-checks the toggle, generation, role, and target immediately before moving.
 local function teleportToTarget(targetPlayer, generation)
@@ -1974,6 +2030,7 @@ stopMurderAutoKill = function(messageKey, silent)
     murderAutoKillEnabled = false
     murderMovementPriority = false
     murderAutoKillGeneration = murderAutoKillGeneration + 1
+    restoreTargetHitbox()
 
     if murderAutoKillToggle and murderAutoKillToggle.Set then
         pcall(function() murderAutoKillToggle:Set(false) end)
@@ -2074,11 +2131,13 @@ setMurderAutoKill = function(state)
 
                                     local stillTargetCharacter, stillTargetRoot = getLivingInnocentTarget(target)
                                     if stillTargetCharacter and stillTargetRoot then
+                                        -- Increase the current target's local root hitbox during this interaction.
+                                        expandTargetHitbox(stillTargetRoot)
                                         local completedGrabBurst = true
 
-                                        -- Fire Grab 15 times in a tight loop with no intentional delay.
+                                        -- Fire Grab 5 times in a tight loop with no intentional delay.
                                         -- Check the toggle and role between calls so the burst can stop promptly.
-                                        for grabAttempt = 1, 15 do
+                                        for grabAttempt = 1, 5 do
                                             if not alive or not murderAutoKillEnabled
                                                 or murderAutoKillGeneration ~= myGeneration then
                                                 completedGrabBurst = false
@@ -2172,6 +2231,9 @@ setMurderAutoKill = function(state)
                                                 end
                                             end
                                         end
+
+                                        -- Always restore the target's original local hitbox after the sequence.
+                                        restoreTargetHitbox()
                                     end
                                 end
                             end
