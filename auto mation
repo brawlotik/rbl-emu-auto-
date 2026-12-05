@@ -176,9 +176,9 @@ local function stopMotion(hrp)
 end
 
 
--- Farm movement uses a linear CFrame tween whose duration is based on the
--- character's actual Humanoid.WalkSpeed (studs per second). Murder Auto Kill
--- keeps its own separate movement logic and is not changed by this helper.
+-- Farm movement uses a linear CFrame tween at half the character's actual
+-- Humanoid.WalkSpeed (studs per second) to reduce shaking during travel.
+-- Murder Auto Kill keeps its own separate movement logic and is not changed.
 local function cancelFarmTween()
     local active = farmTween
     farmTween = nil
@@ -203,11 +203,14 @@ local function cancelFarmReturnTween()
     end
 end
 
+local FARM_SPEED_MULTIPLIER = 0.5 -- Farm moves at half the character's normal WalkSpeed.
+
 local function getFarmMoveSpeed()
     local character = player.Character
     local humanoid = character and character:FindFirstChildOfClass("Humanoid")
     local speed = humanoid and humanoid.WalkSpeed or playerCfg.walkSpeed or 16
-    return math.max(tonumber(speed) or 16, 1)
+    speed = tonumber(speed) or 16
+    return math.max(speed * FARM_SPEED_MULTIPLIER, 1)
 end
 
 local function tweenFarmToPosition(destination)
