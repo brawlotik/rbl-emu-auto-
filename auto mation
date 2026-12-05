@@ -27,7 +27,6 @@ end
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
-local TweenService = game:GetService("TweenService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local UserInputService = game:GetService("UserInputService")
 local TeleportService = game:GetService("TeleportService")
@@ -1322,7 +1321,7 @@ local LANGUAGE_TRANSLATIONS = {
         YOU_PREFIX = "You",
         REFRESH_ROLES = "Refresh player roles",
         MURDER_AUTO_KILL = "Murder Auto Kill",
-        MURDER_AUTO_KILL_DESC = "Continuously checks your role. While you are the murderer, it tweens to each living innocent, sends 15 Grab requests and then 15 Attack requests without intentional delay, then rescans. Farm remains enabled and resumes movement when you are not the murderer.",
+        MURDER_AUTO_KILL_DESC = "Continuously checks your role. While you are the murderer, it teleports to each living innocent, sends 15 Grab requests and then 15 Attack requests without intentional delay, then rescans. Farm remains enabled and resumes movement when you are not the murderer.",
         MURDER_AUTO_STOP_ROLE = "Stopped: your character is no longer detected as the murderer.",
         MURDER_AUTO_STOP_ROUND = "Stopped: no living innocent targets remain; the round may have ended.",
         MURDER_AUTO_REMOTE_MISSING = "ReplicatedStorage.Remotes.Kill is not available yet. The script will keep checking.",
@@ -1420,7 +1419,7 @@ local LANGUAGE_TRANSLATIONS = {
         YOU_PREFIX = "Вы",
         REFRESH_ROLES = "Обновить роли игроков",
         MURDER_AUTO_KILL = "Автоубийство за мардера",
-        MURDER_AUTO_KILL_DESC = "Постоянно проверяет твою роль. Пока ты убийца, плавно перемещается к каждому живому обычному игроку, отправляет 15 запросов Grab, затем 15 запросов Attack без намеренной задержки и заново сканирует цели. Farm остаётся включённым и возобновляет движение, когда ты не убийца.",
+        MURDER_AUTO_KILL_DESC = "Постоянно проверяет твою роль. Пока ты убийца, телепортируется к каждому живому обычному игроку, отправляет 15 запросов Grab, затем 15 запросов Attack без намеренной задержки и заново сканирует цели. Farm остаётся включённым и возобновляет движение, когда ты не убийца.",
         MURDER_AUTO_STOP_ROLE = "Остановлено: твой персонаж больше не определяется как убийца.",
         MURDER_AUTO_STOP_ROUND = "Остановлено: живых обычных игроков не осталось; возможно, раунд завершился.",
         MURDER_AUTO_REMOTE_MISSING = "ReplicatedStorage.Remotes.Kill пока недоступен. Скрипт продолжит проверку.",
@@ -1927,11 +1926,18 @@ local function getMonsterPowerRemote()
     return nil
 end
 
--- Tween-based movement replaces the old instant CFrame teleport.
--- The movement is cancelled if the toggle is disabled, the role changes,
--- the local character respawns, or the selected target is no longer valid.
-local MURDER_TWEEN_SPEED = 120 -- studs per second
-local function tweenGotoTarget(targetPlayer, generation)
+-- Instant CFrame teleport to the selected target.
+-- Re-checks the toggle, generation, role, and target immediately before moving.
+local function teleportToTarget(targetPlayer, generation)
+    if not alive or not murderAutoKillEnabled or murderAutoKillGeneration ~= generation then
+        return false
+    end
+
+    if not isMurdererRole(getPlayerRoleCode(player)) then
+        murderMovementPriority = false
+        return false
+    end
+
     local currentRoot = getHRP()
     local targetCharacter, targetRoot = getLivingInnocentTarget(targetPlayer)
     if not currentRoot or not currentRoot.Parent or not targetCharacter or not targetRoot then
@@ -1940,62 +1946,27 @@ local function tweenGotoTarget(targetPlayer, generation)
 
     local standOff = targetRoot.CFrame * CFrame.new(0, 0, 2.5)
     local destination = CFrame.new(standOff.Position, targetRoot.Position)
-    local distance = (destination.Position - currentRoot.Position).Magnitude
-    if distance <= 1.5 then
-        return true
-    end
 
-    local duration = math.clamp(distance / MURDER_TWEEN_SPEED, 0.12, 7)
-    local tween
-    local createOk, createErr = pcall(function()
-        tween = TweenService:Create(
-            currentRoot,
-            TweenInfo.new(duration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out),
-            { CFrame = destination }
-        )
-    end)
-    if not createOk or not tween then
-        warn("[Stalker Automation] Murder Auto Kill tween creation failed:", createErr)
+    local latestCharacter, latestRoot = getLivingInnocentTarget(targetPlayer)
+    if not alive or not murderAutoKillEnabled or murderAutoKillGeneration ~= generation
+        or not isMurdererRole(getPlayerRoleCode(player))
+        or getHRP() ~= currentRoot or not currentRoot.Parent
+        or latestCharacter ~= targetCharacter or latestRoot ~= targetRoot then
         return false
     end
 
-    local completed = false
-    local playbackState = nil
-    local completionConnection = tween.Completed:Connect(function(state)
-        completed = true
-        playbackState = state
+    local ok, err = pcall(function()
+        currentRoot.CFrame = destination
+        currentRoot.AssemblyLinearVelocity = Vector3.zero
+        currentRoot.AssemblyAngularVelocity = Vector3.zero
     end)
 
-    tween:Play()
-
-    while not completed do
-        if not alive or not murderAutoKillEnabled or murderAutoKillGeneration ~= generation then
-            pcall(function() tween:Cancel() end)
-            completionConnection:Disconnect()
-            return false
-        end
-
-        if not isMurdererRole(getPlayerRoleCode(player)) then
-            murderMovementPriority = false
-            pcall(function() tween:Cancel() end)
-            completionConnection:Disconnect()
-            return false
-        end
-
-        local latestRoot = getHRP()
-        local latestTargetCharacter, latestTargetRoot = getLivingInnocentTarget(targetPlayer)
-        if latestRoot ~= currentRoot or not currentRoot.Parent
-            or latestTargetCharacter ~= targetCharacter or latestTargetRoot ~= targetRoot then
-            pcall(function() tween:Cancel() end)
-            completionConnection:Disconnect()
-            return false
-        end
-
-        task.wait(0.05)
+    if not ok then
+        warn("[Stalker Automation] Murder Auto Kill teleport failed:", err)
+        return false
     end
 
-    completionConnection:Disconnect()
-    return playbackState == Enum.PlaybackState.Completed
+    return true
 end
 
 stopMurderAutoKill = function(messageKey, silent)
@@ -2091,8 +2062,8 @@ setMurderAutoKill = function(state)
 
                                 remoteMissingNotified = false
 
-                                -- Smoothly move to the target instead of teleporting instantly.
-                                local arrived = tweenGotoTarget(target, myGeneration)
+                                -- Teleport instantly to the target.
+                                local arrived = teleportToTarget(target, myGeneration)
                                 if arrived then
                                     -- Re-check the role and target immediately before the Grab burst.
                                     latestRole = getPlayerRoleCode(player)
