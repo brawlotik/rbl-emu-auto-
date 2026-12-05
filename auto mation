@@ -115,6 +115,10 @@ local originalCollisions = {}
 local charParts = {}
 local stalkerParts = {}
 local killerPositions = {}
+-- Decorative lobby monster figures are hidden locally and never count as threats.
+-- Original visual properties are retained so they can be restored on unload.
+local hiddenLobbyFigures = setmetatable({}, { __mode = "k" })
+local hiddenFigureOriginals = setmetatable({}, { __mode = "k" })
 local connections = {}
 local charConn = nil
 
@@ -309,9 +313,132 @@ end
 -- STALKERS (без перебора workspace каждый кадр)
 --==================================================
 
+-- Resolve a descendant to an actual Player.Character. Workspace decorations and
+-- lobby display models are not players and must never trigger Farm evasion.
+local function getOwningPlayerCharacter(obj)
+    local ancestor = obj
+    while ancestor and ancestor ~= workspace do
+        if ancestor:IsA("Model") then
+            local owner = Players:GetPlayerFromCharacter(ancestor)
+            if owner and owner.Character == ancestor then
+                return ancestor, owner
+            end
+        end
+        ancestor = ancestor.Parent
+    end
+    return nil, nil
+end
+
+local function getNearestModelAncestor(obj)
+    local ancestor = obj and obj.Parent
+    while ancestor and ancestor ~= workspace do
+        if ancestor:IsA("Model") then
+            return ancestor
+        end
+        ancestor = ancestor.Parent
+    end
+    return nil
+end
+
+local function rememberAndSetLocalProperty(instance, property, value)
+    if not hiddenFigureOriginals[instance] then
+        local ok, original = pcall(function()
+            return instance[property]
+        end)
+        if ok then
+            hiddenFigureOriginals[instance] = {
+                property = property,
+                value = original,
+            }
+        end
+    end
+    pcall(function()
+        instance[property] = value
+    end)
+end
+
+-- Hide only clearly static, non-player display figures. We do not destroy
+-- instances or alter server state; LocalTransparencyModifier is client-only.
+local function hideLobbyFigureDescendant(descendant)
+    if descendant:IsA("BasePart") then
+        rememberAndSetLocalProperty(descendant, "LocalTransparencyModifier", 1)
+    elseif descendant:IsA("Decal") or descendant:IsA("Texture") then
+        rememberAndSetLocalProperty(descendant, "Transparency", 1)
+    elseif descendant:IsA("BillboardGui") or descendant:IsA("SurfaceGui") then
+        rememberAndSetLocalProperty(descendant, "Enabled", false)
+    end
+end
+
+local function hideStaticLobbyFigure(model)
+    if not model then return end
+
+    local alreadyHidden = hiddenLobbyFigures[model] == true
+    if not alreadyHidden then
+        if Players:GetPlayerFromCharacter(model) then return end
+
+        local partCount = 0
+        local isStatic = true
+        for _, descendant in ipairs(model:GetDescendants()) do
+            if descendant:IsA("BasePart") then
+                partCount = partCount + 1
+                if not descendant.Anchored then
+                    isStatic = false
+                end
+            end
+
+            -- Avoid treating a large anchored map model as a lobby statue.
+            if partCount > 80 then
+                return
+            end
+        end
+
+        -- Only hide a small, fully anchored model that is not any Player.Character.
+        if partCount == 0 or not isStatic then return end
+        hiddenLobbyFigures[model] = true
+    end
+
+    -- Re-apply to descendants added later while the model is streamed in.
+    for _, descendant in ipairs(model:GetDescendants()) do
+        hideLobbyFigureDescendant(descendant)
+    end
+end
+
+local function restoreHiddenLobbyFigures()
+    for instance, state in pairs(hiddenFigureOriginals) do
+        if instance and instance.Parent then
+            pcall(function()
+                instance[state.property] = state.value
+            end)
+        end
+    end
+    table.clear(hiddenFigureOriginals)
+    table.clear(hiddenLobbyFigures)
+end
+
 local function trackStalker(obj)
-    if obj.Name == "StalkerBody" and obj:IsA("BasePart") then
+    -- If a hidden lobby figure streams in additional parts, hide those too.
+    local containingModel = getNearestModelAncestor(obj)
+    if containingModel and hiddenLobbyFigures[containingModel] then
+        -- Hide only this arriving descendant; do not rescan the whole model.
+        hideLobbyFigureDescendant(obj)
+    end
+
+    if obj.Name ~= "StalkerBody" or not obj:IsA("BasePart") then
+        return
+    end
+
+    local character = getOwningPlayerCharacter(obj)
+    if character then
+        -- Only StalkerBody parts belonging to a real current Player.Character
+        -- are valid murderer threats for the Farm danger radius.
         stalkerParts[obj] = true
+        return
+    end
+
+    stalkerParts[obj] = nil
+    local figureModel = getNearestModelAncestor(obj)
+    if figureModel then
+        hideStaticLobbyFigure(figureModel)
     end
 end
 
@@ -339,10 +466,21 @@ task.spawn(function()
 
         for part in pairs(stalkerParts) do
             if part.Parent then
-                if char and part:IsDescendantOf(char) then
-                    isSelf = true
+                local ownerCharacter = getOwningPlayerCharacter(part)
+                if ownerCharacter then
+                    if char and ownerCharacter == char then
+                        isSelf = true
+                    else
+                        table.insert(killerPositions, part.Position)
+                    end
                 else
-                    table.insert(killerPositions, part.Position)
+                    -- It stopped belonging to a live Player.Character (e.g. a
+                    -- lobby statue or a removed character), so ignore it.
+                    stalkerParts[part] = nil
+                    local figureModel = getNearestModelAncestor(part)
+                    if figureModel then
+                        hideStaticLobbyFigure(figureModel)
+                    end
                 end
             else
                 stalkerParts[part] = nil
@@ -1676,6 +1814,7 @@ local function unload()
         fpsLabel = nil
     end
     restoreVisualSettings()
+    restoreHiddenLobbyFigures()
     clearEsp()
     if espHighlightFolder then pcall(function() espHighlightFolder:Destroy() end) espHighlightFolder = nil end
     if espGuiFolder then pcall(function() espGuiFolder:Destroy() end) espGuiFolder = nil end
