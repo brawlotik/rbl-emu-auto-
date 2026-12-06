@@ -29,7 +29,7 @@ end
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
-local TweenService = game:GetService("TweenService")
+local PathfindingService = game:GetService("PathfindingService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local UserInputService = game:GetService("UserInputService")
 local TeleportService = game:GetService("TeleportService")
@@ -100,11 +100,18 @@ local homeCFrame = nil   -- position before Farm was enabled
 local holdCFrame = nil   -- position to hold while waiting for a safe coin
 local evadeCFrame = nil  -- dynamically chosen escape position when no safe coin is available
 local lastTouch = 0
-local farmTween = nil
-local farmTweenTarget = nil
-local farmTweenRoot = nil
-local farmTweenSpeed = nil
-local farmReturnTween = nil
+-- Path-based Farm movement: the character follows walkable waypoints and keeps collisions enabled.
+local farmMoveToken = 0
+local farmMoveTarget = nil
+local farmMoveRoot = nil
+local farmMoveHumanoid = nil
+local farmMoveRunning = false
+local farmMoveArrived = false
+local farmMoveIsReturn = false
+local farmMoveTargetCoin = nil
+local farmMoveBlockedConn = nil
+local farmMoveRetryAt = 0
+local unreachableCoinUntil = setmetatable({}, { __mode = "k" })
 local originalCollisions = {}
 local charParts = {}
 local stalkerParts = {}
@@ -176,134 +183,298 @@ local function stopMotion(hrp)
 end
 
 
--- Farm movement uses a linear CFrame tween at half the character's actual
--- Humanoid.WalkSpeed (studs per second) to reduce shaking during travel.
--- Murder Auto Kill keeps its own separate movement logic and is not changed.
-local function cancelFarmTween()
-    local active = farmTween
-    farmTween = nil
-    farmTweenTarget = nil
-    farmTweenRoot = nil
-    farmTweenSpeed = nil
-
-    if active then
-        pcall(function()
-            active:Cancel()
-        end)
-    end
-end
-
-local function cancelFarmReturnTween()
-    local active = farmReturnTween
-    farmReturnTween = nil
-    if active then
-        pcall(function()
-            active:Cancel()
-        end)
-    end
-end
-
-local FARM_SPEED_MULTIPLIER = 0.5 -- Farm moves at half the character's normal WalkSpeed.
+-- Farm movement uses Roblox pathfinding and Humanoid:MoveTo. Unlike CFrame tweens,
+-- this follows walkable routes, respects solid obstacles, and never enables Farm noclip.
+local FARM_SPEED_MULTIPLIER = 0.5
 
 local function getFarmMoveSpeed()
-    local character = player.Character
-    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-    local speed = humanoid and humanoid.WalkSpeed or playerCfg.walkSpeed or 16
-    speed = tonumber(speed) or 16
-    return math.max(speed * FARM_SPEED_MULTIPLIER, 1)
+    local baseSpeed = tonumber(playerCfg.walkSpeed) or 16
+    return math.max(baseSpeed * FARM_SPEED_MULTIPLIER, 1)
 end
 
-local function tweenFarmToPosition(destination)
-    local hrp = getHRP()
-    if not hrp or not hrp.Parent or typeof(destination) ~= "Vector3" then
-        cancelFarmTween()
+local function cancelFarmMovement()
+    farmMoveToken = farmMoveToken + 1
+
+    if farmMoveBlockedConn then
+        pcall(function() farmMoveBlockedConn:Disconnect() end)
+        farmMoveBlockedConn = nil
+    end
+
+    local humanoid = farmMoveHumanoid
+    local root = farmMoveRoot
+
+    farmMoveTarget = nil
+    farmMoveRoot = nil
+    farmMoveHumanoid = nil
+    farmMoveRunning = false
+    farmMoveArrived = false
+    farmMoveIsReturn = false
+    farmMoveTargetCoin = nil
+    farmMoveRetryAt = 0
+
+    if humanoid and humanoid.Parent then
+        pcall(function()
+            humanoid:Move(Vector3.zero, false)
+            if root and root.Parent then
+                humanoid:MoveTo(root.Position)
+            end
+            humanoid.WalkSpeed = tonumber(playerCfg.walkSpeed) or 16
+        end)
+    end
+end
+
+local function cancelFarmReturnMovement()
+    if farmMoveIsReturn then
+        cancelFarmMovement()
+    end
+end
+
+local function isFarmMoveCurrent(token, root, humanoid, isReturn, targetCoin)
+    if not alive or token ~= farmMoveToken then
+        return false
+    end
+    if not root or not root.Parent or not humanoid or not humanoid.Parent or humanoid.Health <= 0 then
+        return false
+    end
+    if player.Character ~= root.Parent then
         return false
     end
 
-    local distance = (destination - hrp.Position).Magnitude
-    if distance <= 1.25 then
-        cancelFarmTween()
-        stopMotion(hrp)
-        return true
+    if isReturn then
+        return not enabled and not murderMovementPriority
     end
 
-    local speed = getFarmMoveSpeed()
-    local targetCFrame = CFrame.new(destination)
-
-    -- Do not recreate the tween every Heartbeat. Restart only if the target,
-    -- character root, or current WalkSpeed meaningfully changed.
-    if farmTween and farmTweenRoot == hrp and farmTween.PlaybackState == Enum.PlaybackState.Playing
-        and farmTweenTarget and (farmTweenTarget.Position - destination).Magnitude <= 1.5
-        and farmTweenSpeed and math.abs(farmTweenSpeed - speed) < 0.5 then
-        return true
-    end
-
-    cancelFarmTween()
-
-    local duration = math.max(distance / speed, 0.05)
-    local tweenInfo = TweenInfo.new(duration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out)
-    local ok, created = pcall(function()
-        return TweenService:Create(hrp, tweenInfo, { CFrame = targetCFrame })
-    end)
-    if not ok or not created then
+    if not enabled or selfStalker or murderMovementPriority then
         return false
     end
+    if targetCoin and (not targetCoin.Parent or currentCoin ~= targetCoin or mode ~= "coin") then
+        return false
+    end
+    return true
+end
 
-    farmTween = created
-    farmTweenTarget = targetCFrame
-    farmTweenRoot = hrp
-    farmTweenSpeed = speed
+local function finishFarmMove(token, root, humanoid, targetCoin, succeeded, isReturn)
+    if token ~= farmMoveToken then
+        return
+    end
 
-    created.Completed:Connect(function(playbackState)
-        if farmTween == created then
-            farmTween = nil
-            farmTweenRoot = nil
-            farmTweenSpeed = nil
-            if playbackState ~= Enum.PlaybackState.Completed then
-                farmTweenTarget = nil
+    if farmMoveBlockedConn then
+        pcall(function() farmMoveBlockedConn:Disconnect() end)
+        farmMoveBlockedConn = nil
+    end
+
+    farmMoveRunning = false
+    farmMoveRoot = root
+    farmMoveHumanoid = humanoid
+    farmMoveIsReturn = isReturn
+
+    if succeeded then
+        farmMoveArrived = true
+        farmMoveRetryAt = 0
+    else
+        farmMoveArrived = false
+        -- Keep the failed destination so the Heartbeat loop respects the retry cooldown.
+        farmMoveRetryAt = os.clock() + 1.25
+
+        if targetCoin and targetCoin.Parent then
+            unreachableCoinUntil[targetCoin] = os.clock() + 5
+            if currentCoin == targetCoin then
+                currentCoin, currentPart = nil, nil
+                mode = "idle"
             end
         end
-    end)
+    end
 
-    created:Play()
-    return true
+    if humanoid and humanoid.Parent then
+        pcall(function()
+            humanoid:Move(Vector3.zero, false)
+            if root and root.Parent then
+                humanoid:MoveTo(root.Position)
+            end
+            humanoid.WalkSpeed = tonumber(playerCfg.walkSpeed) or 16
+        end)
+    end
 end
 
-local function tweenFarmReturnTo(cframe)
-    local hrp = getHRP()
-    if not hrp or not hrp.Parent or typeof(cframe) ~= "CFrame" then
+local function moveFarmAlongPath(destination, targetCoin, isReturn)
+    isReturn = isReturn == true
+
+    local character = player.Character
+    local root = getHRP()
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if not root or not root.Parent or not humanoid or humanoid.Health <= 0
+        or typeof(destination) ~= "Vector3" then
+        cancelFarmMovement()
         return false
     end
 
-    cancelFarmTween()
-    cancelFarmReturnTween()
+    local distance = (destination - root.Position).Magnitude
+    local sameTarget = farmMoveTarget and (farmMoveTarget - destination).Magnitude <= 2
+        and farmMoveRoot == root
+        and farmMoveIsReturn == isReturn
+        and farmMoveTargetCoin == targetCoin
 
-    local distance = (cframe.Position - hrp.Position).Magnitude
-    if distance <= 1.25 then
-        stopMotion(hrp)
+    if sameTarget and farmMoveRunning then
         return true
     end
 
-    local duration = math.max(distance / getFarmMoveSpeed(), 0.05)
-    local ok, created = pcall(function()
-        return TweenService:Create(
-            hrp,
-            TweenInfo.new(duration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out),
-            { CFrame = cframe }
-        )
-    end)
-    if not ok or not created then
+    if sameTarget and farmMoveArrived then
+        if distance <= 5 then
+            return true
+        end
+        farmMoveArrived = false
+    end
+
+    if sameTarget and os.clock() < farmMoveRetryAt then
         return false
     end
 
-    farmReturnTween = created
-    created.Completed:Connect(function()
-        if farmReturnTween == created then
-            farmReturnTween = nil
+    if distance <= 2.5 then
+        if not sameTarget or farmMoveRunning then
+            cancelFarmMovement()
         end
+        farmMoveTarget = destination
+        farmMoveRoot = root
+        farmMoveHumanoid = humanoid
+        farmMoveArrived = true
+        farmMoveIsReturn = isReturn
+        farmMoveTargetCoin = targetCoin
+        humanoid.WalkSpeed = tonumber(playerCfg.walkSpeed) or 16
+        return true
+    end
+
+    cancelFarmMovement()
+    local token = farmMoveToken
+    farmMoveTarget = destination
+    farmMoveRoot = root
+    farmMoveHumanoid = humanoid
+    farmMoveRunning = true
+    farmMoveIsReturn = isReturn
+    farmMoveTargetCoin = targetCoin
+    farmMoveArrived = false
+
+    local moveSpeed = getFarmMoveSpeed()
+    humanoid.WalkSpeed = moveSpeed
+
+    task.spawn(function()
+        local reachedDestination = false
+        local maxAttempts = 3
+        local agentRadius = math.max((root.Size.X or 2) * 0.5, 1.5)
+        local agentHeight = math.max(root.Size.Y + humanoid.HipHeight, 5)
+        local jumpHeight = math.clamp((humanoid.JumpPower * humanoid.JumpPower) / (2 * math.max(workspace.Gravity, 1)), 4, 12)
+
+        for attempt = 1, maxAttempts do
+            if not isFarmMoveCurrent(token, root, humanoid, isReturn, targetCoin) then
+                return
+            end
+
+            local path = PathfindingService:CreatePath({
+                AgentRadius = agentRadius,
+                AgentHeight = agentHeight,
+                AgentCanJump = true,
+                AgentJumpHeight = jumpHeight,
+                AgentMaxSlope = humanoid.MaxSlopeAngle,
+                WaypointSpacing = 4,
+            })
+
+            local computeOK = pcall(function()
+                path:ComputeAsync(root.Position, destination)
+            end)
+
+            if computeOK and path.Status == Enum.PathStatus.Success then
+                local waypoints = path:GetWaypoints()
+                if #waypoints > 0 then
+                    local blockedIndex = nil
+                    local waypointIndex = 1
+                    local pathBlockedConn = path.Blocked:Connect(function(index)
+                        if index >= waypointIndex then
+                            blockedIndex = index
+                        end
+                    end)
+                    farmMoveBlockedConn = pathBlockedConn
+
+                    local pathSucceeded = true
+
+                    for index, waypoint in ipairs(waypoints) do
+                        waypointIndex = index
+
+                        if not isFarmMoveCurrent(token, root, humanoid, isReturn, targetCoin) then
+                            pathSucceeded = false
+                            break
+                        end
+                        if blockedIndex and blockedIndex >= index then
+                            pathSucceeded = false
+                            break
+                        end
+
+                        if waypoint.Action == Enum.PathWaypointAction.Jump then
+                            humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+                        end
+
+                        local reachedWaypoint = nil
+                        local moveFinishedConn = humanoid.MoveToFinished:Connect(function(reached)
+                            reachedWaypoint = reached
+                        end)
+
+                        humanoid.WalkSpeed = getFarmMoveSpeed()
+                        humanoid:MoveTo(waypoint.Position)
+
+                        local segmentDistance = (waypoint.Position - root.Position).Magnitude
+                        local deadline = os.clock() + math.max(segmentDistance / math.max(humanoid.WalkSpeed, 1) + 3, 3)
+
+                        while isFarmMoveCurrent(token, root, humanoid, isReturn, targetCoin)
+                            and reachedWaypoint == nil
+                            and not (blockedIndex and blockedIndex >= waypointIndex)
+                            and os.clock() < deadline do
+                            -- Keep Farm at half the configured WalkSpeed, including while settings change.
+                            humanoid.WalkSpeed = getFarmMoveSpeed()
+                            task.wait(0.05)
+                        end
+
+                        pcall(function() moveFinishedConn:Disconnect() end)
+
+                        if reachedWaypoint ~= true or (blockedIndex and blockedIndex >= waypointIndex) then
+                            pathSucceeded = false
+                            break
+                        end
+                    end
+
+                    pcall(function() pathBlockedConn:Disconnect() end)
+                    if farmMoveBlockedConn == pathBlockedConn then
+                        farmMoveBlockedConn = nil
+                    end
+
+                    if not isFarmMoveCurrent(token, root, humanoid, isReturn, targetCoin) then
+                        return
+                    end
+
+                    if pathSucceeded and (destination - root.Position).Magnitude <= 5 then
+                        reachedDestination = true
+                        break
+                    end
+                end
+            end
+
+            if attempt < maxAttempts then
+                task.wait(0.2)
+            end
+        end
+
+        if token ~= farmMoveToken then
+            return
+        end
+        finishFarmMove(token, root, humanoid, targetCoin, reachedDestination, isReturn)
     end)
-    created:Play()
+
     return true
+end
+
+local function moveFarmReturnAlongPath(cframe)
+    if typeof(cframe) ~= "CFrame" then
+        return false
+    end
+    cancelFarmMovement()
+    return moveFarmAlongPath(cframe.Position, nil, true)
 end
 
 --==================================================
@@ -451,7 +622,7 @@ connect(workspace.DescendantRemoving, function(obj)
     stalkerParts[obj] = nil
 
     -- If the coin currently being approached is removed (or any part of its
-    -- model is removed), cancel its tween immediately. The next Farm scan may
+    -- model is removed), cancel its path immediately. The next Farm scan may
     -- select another coin that still exists, but it will never keep travelling
     -- toward a stale/cached position of the vanished coin.
     local target = currentCoin
@@ -464,7 +635,7 @@ connect(workspace.DescendantRemoving, function(obj)
         end
 
         if related then
-            cancelFarmTween()
+            cancelFarmMovement()
             currentCoin, currentPart = nil, nil
             if mode == "coin" then
                 mode = "idle"
@@ -595,8 +766,8 @@ local function restoreCollisions()
 end
 
 local function onCharacter(char)
-    cancelFarmTween()
-    cancelFarmReturnTween()
+    cancelFarmMovement()
+    cancelFarmReturnMovement()
     table.clear(charParts)
     table.clear(originalCollisions)
 
@@ -633,24 +804,65 @@ connect(player.CharacterAdded, onCharacter)
 --==================================================
 
 -- Farm only travels toward coin instances that currently exist in MapCoins.
--- It deliberately does not tween toward remembered/stale coin coordinates.
+-- It deliberately does not move toward remembered/stale coin coordinates.
 local function findMapCoinsFolder()
     return workspace:FindFirstChild("MapCoins") or workspace:FindFirstChild("MapCoins", true)
+end
+
+local function getCoinApproachPosition(coin)
+    local coinPosition = getPosition(coin)
+    local root = getHRP()
+    local humanoid = getHumanoid()
+    if not root or not humanoid then
+        return coinPosition - Vector3.new(0, cfg.depth, 0)
+    end
+
+    -- Find the collidable floor below the coin. This gives pathfinding a reachable
+    -- standing position instead of asking the character to move beneath the floor.
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local ignoreList = { player.Character }
+    local coinsFolder = findMapCoinsFolder()
+    if coinsFolder then
+        table.insert(ignoreList, coinsFolder)
+    end
+    params.FilterDescendantsInstances = ignoreList
+    pcall(function() params.RespectCanCollide = true end)
+
+    local origin = coinPosition + Vector3.new(0, 2, 0)
+    local result = workspace:Raycast(origin, Vector3.new(0, -120, 0), params)
+    if result then
+        local standingOffset = humanoid.HipHeight + (root.Size.Y * 0.5) + 0.15
+        return Vector3.new(coinPosition.X, result.Position.Y + standingOffset, coinPosition.Z)
+    end
+
+    -- If there is no floor hit, pathfinding will try the coin's nearby level;
+    -- it will stop rather than clipping through geometry if no route exists.
+    return coinPosition - Vector3.new(0, math.max(cfg.depth, 2), 0)
 end
 
 local function pickCoin(fromPos)
     local mapCoins = findMapCoinsFolder()
     if not mapCoins then return nil end
 
+    local now = os.clock()
     local best, bestDist = nil, nil
     for _, coin in ipairs(mapCoins:GetChildren()) do
         local part = getPart(coin)
         if part and part.Parent then
-            local pos = getPosition(coin)
-            if not isDangerous(pos) then
-                local distance = (fromPos - pos).Magnitude
-                if not bestDist or distance < bestDist then
-                    best, bestDist = coin, distance
+            local blockedUntil = unreachableCoinUntil[coin]
+            if blockedUntil and blockedUntil <= now then
+                unreachableCoinUntil[coin] = nil
+                blockedUntil = nil
+            end
+
+            if not blockedUntil then
+                local pos = getPosition(coin)
+                if not isDangerous(pos) then
+                    local distance = (fromPos - pos).Magnitude
+                    if not bestDist or distance < bestDist then
+                        best, bestDist = coin, distance
+                    end
                 end
             end
         end
@@ -662,7 +874,7 @@ end
 local function decide()
     local hrp = getHRP()
     if not hrp then
-        cancelFarmTween()
+        cancelFarmMovement()
         currentCoin, currentPart = nil, nil
         mode = "idle"
         return
@@ -685,10 +897,10 @@ local function decide()
         end
     end
 
-    -- No live safe coin is available: stop the current coin tween immediately.
+    -- No live safe coin is available: stop the current coin path immediately.
     -- We do not travel to cached positions of coins that have disappeared.
     currentCoin, currentPart = nil, nil
-    cancelFarmTween()
+    cancelFarmMovement()
 
     local threatDistance = nearestStalkerDistance(hrp.Position)
     local evadeTrigger = math.max(cfg.danger * 4, 60)
@@ -722,7 +934,7 @@ end
             if selfStalker then
                 restoreCollisions()
                 currentCoin, currentPart = nil, nil
-                cancelFarmTween()
+                cancelFarmMovement()
                 mode = "idle"
                 holdCFrame = nil
                 evadeCFrame = nil
@@ -730,7 +942,7 @@ end
                 local ok, err = pcall(decide)
                 if not ok then
                     warn("[YouTube: TheSmiley]", err)
-                    cancelFarmTween()
+                    cancelFarmMovement()
                 end
             end
         end
@@ -740,28 +952,34 @@ end
 end)
 
 --==================================================
--- MOVEMENT (Farm uses WalkSpeed-based TweenService travel)
+-- MOVEMENT (Farm uses collision-aware PathfindingService navigation)
 --==================================================
 
 connect(RunService.Heartbeat, function()
-    if not enabled or selfStalker or murderMovementPriority then
-        cancelFarmTween()
+    if murderMovementPriority or selfStalker then
+        cancelFarmMovement()
+        return
+    end
+
+    -- When Farm is disabled, allow only the one-time path back to the start position.
+    if not enabled then
+        if not farmMoveIsReturn then
+            cancelFarmMovement()
+        end
         return
     end
 
     local hrp = getHRP()
     if not hrp then
-        cancelFarmTween()
+        cancelFarmMovement()
         return
     end
 
     if mode == "coin" and currentCoin and currentCoin.Parent and currentPart and currentPart.Parent then
-        local coinPosition = getPosition(currentCoin)
-        local farmPosition = coinPosition - Vector3.new(0, cfg.depth, 0)
-        tweenFarmToPosition(farmPosition)
+        local farmPosition = getCoinApproachPosition(currentCoin)
+        moveFarmAlongPath(farmPosition, currentCoin, false)
 
-        -- Trigger touch only near the coin so collection happens on arrival,
-        -- rather than repeatedly firing the touch event from across the map.
+        -- Touch the coin only after reaching its walkable approach point.
         if firetouchinterest and (hrp.Position - currentPart.Position).Magnitude <= 12
             and os.clock() - lastTouch >= 0.1 then
             lastTouch = os.clock()
@@ -770,24 +988,24 @@ connect(RunService.Heartbeat, function()
         end
 
     elseif mode == "evade" and evadeCFrame then
-        -- Escape movement is also gradual and uses the player's current WalkSpeed.
-        tweenFarmToPosition(evadeCFrame.Position)
+        moveFarmAlongPath(evadeCFrame.Position, nil, false)
 
     elseif mode == "idle" and holdCFrame then
-        -- Stay put normally; only return gradually if another movement displaced us.
         if (hrp.Position - holdCFrame.Position).Magnitude > 3 then
-            tweenFarmToPosition(holdCFrame.Position)
+            moveFarmAlongPath(holdCFrame.Position, nil, false)
         else
-            cancelFarmTween()
+            cancelFarmMovement()
         end
     else
-        cancelFarmTween()
+        cancelFarmMovement()
     end
 end)
 
 connect(RunService.Stepped, function()
-    local farmNoclip = enabled and not selfStalker and not murderMovementPriority and mode == "coin"
-    if farmNoclip or playerCfg.noclip then
+    -- Farm must always keep normal character collisions so pathfinding cannot
+    -- move through walls. Manual Player Noclip is suspended while Farm owns movement.
+    local farmOwnsMovement = enabled or farmMoveRunning or farmMoveIsReturn
+    if playerCfg.noclip and not farmOwnsMovement then
         applyNoclip()
     elseif next(originalCollisions) ~= nil then
         restoreCollisions()
@@ -807,7 +1025,11 @@ local function applyPlayerStats()
     local hum = getHumanoid()
     if not hum then return end
 
-    hum.WalkSpeed = playerCfg.walkSpeed
+    if farmMoveRunning then
+        hum.WalkSpeed = getFarmMoveSpeed()
+    else
+        hum.WalkSpeed = playerCfg.walkSpeed
+    end
     hum.UseJumpPower = true
     hum.JumpPower = playerCfg.jumpPower
 end
@@ -881,6 +1103,13 @@ startFly = function()
         local root = getHRP()
         local camera = workspace.CurrentCamera
         if not root or not camera or not flyVelocity or not flyGyro then return end
+
+        -- Farm's pathfinding owns movement while enabled; suspend manual flight
+        -- so BodyVelocity cannot fight MoveTo or push the character into obstacles.
+        if enabled then
+            flyVelocity.Velocity = Vector3.zero
+            return
+        end
 
         local direction = Vector3.zero
         if UserInputService:IsKeyDown(Enum.KeyCode.W) then
@@ -1476,8 +1705,8 @@ setEnabled = function(value)
     enabled = value
 
     if value then
-        cancelFarmReturnTween()
-        cancelFarmTween()
+        cancelFarmReturnMovement()
+        cancelFarmMovement()
         return
     end
 
@@ -1486,13 +1715,13 @@ setEnabled = function(value)
 
     currentCoin, currentPart = nil, nil
     evadeCFrame = nil
-    cancelFarmTween()
+    cancelFarmMovement()
 
     -- Return to the starting position gradually, at the current Humanoid.WalkSpeed.
     if returnCFrame and wasHidden and not murderMovementPriority then
-        tweenFarmReturnTo(returnCFrame)
+        moveFarmReturnAlongPath(returnCFrame)
     else
-        cancelFarmReturnTween()
+        cancelFarmReturnMovement()
     end
 
     restoreCollisions()
