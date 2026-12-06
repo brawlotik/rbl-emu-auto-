@@ -117,6 +117,9 @@ local originalCollisions = {}
 local charParts = {}
 local stalkerParts = {}
 local killerPositions = {}
+-- Farm mirrors the role rule used by Murder Auto Kill: a live, fully loaded
+-- player character without a direct Health marker is a suspected murderer.
+local farmRoleSeen = setmetatable({}, { __mode = "k" })
 -- Decorative lobby monster figures are hidden locally and never count as threats.
 -- Original visual properties are retained so they can be restored on unload.
 local hiddenLobbyFigures = setmetatable({}, { __mode = "k" })
@@ -190,19 +193,25 @@ local function stopMotion(hrp)
 end
 
 
--- Farm movement uses Roblox pathfinding and Humanoid:MoveTo. Unlike CFrame tweens,
--- this follows walkable routes, respects solid obstacles, and never enables Farm noclip.
-local FARM_SPEED_MULTIPLIER = 1.5 -- 3x faster than the previous 0.5x Farm speed
+-- Farm follows collision-aware Pathfinding waypoints with normal character
+-- collisions. It never CFrame-tweens, noclips, or jumps over obstacles.
+local FARM_SPEED_MULTIPLIER = 4.5
+-- Evasion uses four times the normal Farm speed so the character exits the
+-- danger area quickly while still following collision-aware waypoints.
+local FARM_EVADE_SPEED_MULTIPLIER = FARM_SPEED_MULTIPLIER * 4
 
-local function getFarmMoveSpeed()
+local function getFarmMoveSpeed(evading)
     local baseSpeed = tonumber(playerCfg.walkSpeed) or 16
-    return math.max(baseSpeed * FARM_SPEED_MULTIPLIER, 1)
+    local isEvading = (evading == true) or mode == "evade"
+    local multiplier = isEvading and FARM_EVADE_SPEED_MULTIPLIER or FARM_SPEED_MULTIPLIER
+    return math.max(baseSpeed * multiplier, 1)
 end
 
--- Keep Farm well clear of real player-controlled murderers. Lobby statues are
--- filtered earlier and never enter killerPositions.
+-- The previous build used 4x cfg.danger (minimum 100). This raises that
+-- effective radius by another factor of four: 16x cfg.danger (minimum 400).
+-- Lobby figures are excluded by the Player.Character-based scanner below.
 local function getFarmSafetyRadius()
-    return math.max((tonumber(cfg.danger) or 25) * 2.5, 60)
+    return math.max((tonumber(cfg.danger) or 25) * 16, 400)
 end
 
 local function nearestStalkerDistance(pos)
@@ -247,7 +256,16 @@ local function cancelFarmMovement()
             if root and root.Parent then
                 humanoid:MoveTo(root.Position)
             end
-            humanoid.WalkSpeed = tonumber(playerCfg.walkSpeed) or 16
+            if enabled and not murderMovementPriority then
+                humanoid.WalkSpeed = getFarmMoveSpeed()
+                humanoid.JumpPower = 0
+                humanoid.Jump = false
+                pcall(function() humanoid.AutoJumpEnabled = false end)
+            else
+                humanoid.WalkSpeed = tonumber(playerCfg.walkSpeed) or 16
+                humanoid.JumpPower = tonumber(playerCfg.jumpPower) or 50
+                pcall(function() humanoid.AutoJumpEnabled = true end)
+            end
         end)
     end
 end
@@ -331,7 +349,16 @@ local function finishFarmMove(token, root, humanoid, targetCoin, succeeded, isRe
             if root and root.Parent then
                 humanoid:MoveTo(root.Position)
             end
-            humanoid.WalkSpeed = tonumber(playerCfg.walkSpeed) or 16
+            if enabled and not murderMovementPriority then
+                humanoid.WalkSpeed = getFarmMoveSpeed()
+                humanoid.JumpPower = 0
+                humanoid.Jump = false
+                pcall(function() humanoid.AutoJumpEnabled = false end)
+            else
+                humanoid.WalkSpeed = tonumber(playerCfg.walkSpeed) or 16
+                humanoid.JumpPower = tonumber(playerCfg.jumpPower) or 50
+                pcall(function() humanoid.AutoJumpEnabled = true end)
+            end
         end)
     end
 end
@@ -379,7 +406,10 @@ local function moveFarmAlongPath(destination, targetCoin, isReturn)
         farmMoveArrived = true
         farmMoveIsReturn = isReturn
         farmMoveTargetCoin = targetCoin
-        humanoid.WalkSpeed = tonumber(playerCfg.walkSpeed) or 16
+        humanoid.WalkSpeed = getFarmMoveSpeed()
+        humanoid.JumpPower = 0
+        humanoid.Jump = false
+        pcall(function() humanoid.AutoJumpEnabled = false end)
         if targetCoin then
             recentlyVisitedCoinUntil[targetCoin] = os.clock() + 1.1
         end
@@ -398,13 +428,17 @@ local function moveFarmAlongPath(destination, targetCoin, isReturn)
 
     local moveSpeed = getFarmMoveSpeed()
     humanoid.WalkSpeed = moveSpeed
+    humanoid.JumpPower = 0
+    humanoid.Jump = false
+    pcall(function() humanoid.AutoJumpEnabled = false end)
 
     task.spawn(function()
         local reachedDestination = false
         local maxAttempts = 3
         local agentRadius = math.max((root.Size.X or 2) * 0.5, 1.5)
         local agentHeight = math.max(root.Size.Y + humanoid.HipHeight, 5)
-        local jumpHeight = math.clamp((humanoid.JumpPower * humanoid.JumpPower) / (2 * math.max(workspace.Gravity, 1)), 4, 12)
+        local initialThreatDistance = nearestStalkerDistance(root.Position)
+        local escapeMinClearance = math.max(initialThreatDistance - 20, 5)
 
         for attempt = 1, maxAttempts do
             if not isFarmMoveCurrent(token, root, humanoid, isReturn, targetCoin) then
@@ -414,8 +448,8 @@ local function moveFarmAlongPath(destination, targetCoin, isReturn)
             local path = PathfindingService:CreatePath({
                 AgentRadius = agentRadius,
                 AgentHeight = agentHeight,
-                AgentCanJump = true,
-                AgentJumpHeight = jumpHeight,
+                AgentCanJump = false,
+                AgentJumpHeight = 0,
                 AgentMaxSlope = humanoid.MaxSlopeAngle,
                 WaypointSpacing = 4,
             })
@@ -428,14 +462,24 @@ local function moveFarmAlongPath(destination, targetCoin, isReturn)
                 local waypoints = path:GetWaypoints()
                 if #waypoints > 0 then
                     local routeSafe = true
-                    if targetCoin and #killerPositions > 0 then
+                    if #killerPositions > 0 and not isReturn then
                         local travelled = 0
                         local previousPosition = root.Position
                         local keepAway = getFarmSafetyRadius()
                         for _, checkWaypoint in ipairs(waypoints) do
                             travelled = travelled + (checkWaypoint.Position - previousPosition).Magnitude
                             previousPosition = checkWaypoint.Position
-                            if travelled >= 12 and nearestStalkerDistance(checkWaypoint.Position) < keepAway then
+                            local clearance = nearestStalkerDistance(checkWaypoint.Position)
+
+                            if targetCoin then
+                                -- Never route through the murderer's safety buffer on the way to a coin.
+                                if travelled >= 4 and clearance < keepAway then
+                                    routeSafe = false
+                                    break
+                                end
+                            elseif clearance < escapeMinClearance then
+                                -- An escape path may go around an obstacle, but must not move
+                                -- materially closer to a murderer than the starting distance.
                                 routeSafe = false
                                 break
                             end
@@ -470,9 +514,11 @@ local function moveFarmAlongPath(destination, targetCoin, isReturn)
                             break
                         end
 
-                        if waypoint.Action == Enum.PathWaypointAction.Jump then
-                            humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
-                        end
+                        -- Jumping is deliberately disabled for Farm. Routes that require
+                        -- a jump are rejected by AgentCanJump=false and retried/skipped.
+                        humanoid.Jump = false
+                        humanoid.JumpPower = 0
+                        pcall(function() humanoid.AutoJumpEnabled = false end)
 
                         local reachedWaypoint = nil
                         local moveFinishedConn = humanoid.MoveToFinished:Connect(function(reached)
@@ -488,11 +534,15 @@ local function moveFarmAlongPath(destination, targetCoin, isReturn)
                         while isFarmMoveCurrent(token, root, humanoid, isReturn, targetCoin)
                             and reachedWaypoint == nil
                             and not (blockedIndex and blockedIndex >= waypointIndex)
-                            and not (targetCoin and travelledAlongRoute >= 12
-                                and nearestStalkerDistance(waypoint.Position) < getFarmSafetyRadius())
+                            and (not targetCoin or nearestStalkerDistance(waypoint.Position) >= getFarmSafetyRadius())
+                            and (targetCoin or isReturn or nearestStalkerDistance(waypoint.Position) >= escapeMinClearance)
                             and os.clock() < deadline do
-                            -- Keep Farm at 1.5x the configured WalkSpeed, including while settings change.
+                            -- Keep coin movement at 4.5x and evasion at 18x WalkSpeed;
+                            -- both continue to use Pathfinding and normal collisions.
                             humanoid.WalkSpeed = getFarmMoveSpeed()
+                            humanoid.Jump = false
+                            humanoid.JumpPower = 0
+                            pcall(function() humanoid.AutoJumpEnabled = false end)
                             task.wait(0.05)
                         end
 
@@ -712,44 +762,54 @@ connect(workspace.DescendantRemoving, function(obj)
     end
 end)
 
--- обновление позиций сталкеров 10 раз в секунду
+-- Refresh murderer positions from actual Player.Character models every 0.1s.
+-- The role rule matches the Murder Auto Kill detector: HumanoidRootPart is
+-- present for both roles; living innocent players have a direct Health marker.
 task.spawn(function()
     local lastRescan = os.clock()
 
     while alive do
-        local char = player.Character
+        local now = os.clock()
+        local localCharacter = player.Character
         local isSelf = false
-
         table.clear(killerPositions)
 
-        for part in pairs(stalkerParts) do
-            if part.Parent then
-                local ownerCharacter = getOwningPlayerCharacter(part)
-                if ownerCharacter then
-                    if char and ownerCharacter == char then
-                        isSelf = true
-                    else
-                        table.insert(killerPositions, part.Position)
+        for _, plr in ipairs(Players:GetPlayers()) do
+            local character = plr.Character
+            if character and character.Parent then
+                local seen = farmRoleSeen[plr]
+                if not seen or seen.character ~= character then
+                    seen = { character = character, since = now }
+                    farmRoleSeen[plr] = seen
+                end
+
+                local humanoid = character:FindFirstChildOfClass("Humanoid")
+                local root = character:FindFirstChild("HumanoidRootPart")
+                local healthMarker = character:FindFirstChild("Health")
+                local hasStalkerBody = character:FindFirstChild("StalkerBody", true) ~= nil
+                local fullyLoaded = now - seen.since >= 2.5
+
+                if humanoid and humanoid.Health > 0 and root and root:IsA("BasePart") then
+                    local isMurderer = hasStalkerBody or (fullyLoaded and healthMarker == nil)
+                    if plr == player or character == localCharacter then
+                        isSelf = isMurderer
+                    elseif isMurderer then
+                        table.insert(killerPositions, root.Position)
                     end
-                else
-                    -- It stopped belonging to a live Player.Character (e.g. a
-                    -- lobby statue or a removed character), so ignore it.
-                    stalkerParts[part] = nil
-                    local figureModel = getNearestModelAncestor(part)
-                    if figureModel then
-                        hideStaticLobbyFigure(figureModel)
-                    end
+                elseif plr == player then
+                    isSelf = false
                 end
             else
-                stalkerParts[part] = nil
+                farmRoleSeen[plr] = nil
             end
         end
 
         selfStalker = isSelf
 
-        -- редкая полная проверка на случай переименованных объектов
-        if os.clock() - lastRescan > 3 then
-            lastRescan = os.clock()
+        -- Keep the decoration filter/rescan: static lobby figures are hidden locally,
+        -- but only real Player.Character models above are treated as threats.
+        if now - lastRescan > 3 then
+            lastRescan = now
             rescanStalkers()
         end
 
@@ -760,26 +820,44 @@ end)
 -- Выбираем направление, в котором точка будет дальше всего от всех известных сталкеров.
 -- Это динамическое уклонение, а не заранее заданная безопасная позиция.
 local function findEscapePosition(fromPos)
-    local escapeDistance = math.min(math.max(getFarmSafetyRadius() * 1.5, cfg.danger * 4, 90), 180)
+    local safetyRadius = getFarmSafetyRadius()
+    -- Never cap this distance below the danger radius. The old 180-stud cap
+    -- could place the escape point inside the new, much larger safety buffer.
+    local escapeDistances = {
+        safetyRadius * 1.55,
+        safetyRadius * 1.9,
+        safetyRadius * 2.25,
+    }
     local bestPosition = fromPos
     local bestClearance = -math.huge
 
-    for index = 0, 15 do
-        local angle = (math.pi * 2 * index) / 16
+    -- Search a full circle at several distances and maximize distance from
+    -- the nearest real murderer. Decorative lobby models are not in this list.
+    for index = 0, 31 do
+        local angle = (math.pi * 2 * index) / 32
         local direction = Vector3.new(math.cos(angle), 0, math.sin(angle))
-        local candidate = fromPos + direction * escapeDistance
-        local clearance = math.huge
 
-        for i = 1, #killerPositions do
-            local distance = (candidate - killerPositions[i]).Magnitude
-            if distance < clearance then
-                clearance = distance
+        for _, escapeDistance in ipairs(escapeDistances) do
+            local candidate = fromPos + direction * escapeDistance
+            local clearance = math.huge
+
+            for i = 1, #killerPositions do
+                local distance = (candidate - killerPositions[i]).Magnitude
+                if distance < clearance then
+                    clearance = distance
+                end
             end
-        end
 
-        if clearance > bestClearance then
-            bestClearance = clearance
-            bestPosition = candidate
+            -- Prefer a point clearly outside the safety radius; among those,
+            -- choose the one with the greatest clearance from every murderer.
+            local score = clearance
+            if clearance < safetyRadius * 1.35 then
+                score = score - (safetyRadius * 1.35 - clearance) * 3
+            end
+            if score > bestClearance then
+                bestClearance = score
+                bestPosition = candidate
+            end
         end
     end
 
@@ -955,6 +1033,31 @@ local function decide()
     end
 
     local previousMode = mode
+    local threatDistance = nearestStalkerDistance(hrp.Position)
+
+    -- If a real murderer enters the safety buffer, cancel the coin route and
+    -- choose an escape route first. This takes priority over every coin target.
+    if threatDistance <= getFarmSafetyRadius() then
+        currentCoin, currentPart = nil, nil
+        if previousMode ~= "evade" or not evadeCFrame then
+            cancelFarmMovement()
+            evadeCFrame = CFrame.new(findEscapePosition(hrp.Position))
+        else
+            local remainingToEscape = (evadeCFrame.Position - hrp.Position).Magnitude
+            local destinationClearance = nearestStalkerDistance(evadeCFrame.Position)
+            local pathFailed = not farmMoveRunning and not farmMoveArrived
+                and os.clock() >= farmMoveRetryAt
+            if remainingToEscape <= 8
+                or destinationClearance < getFarmSafetyRadius() * 1.35
+                or pathFailed then
+                cancelFarmMovement()
+                evadeCFrame = CFrame.new(findEscapePosition(hrp.Position))
+            end
+        end
+        mode = "evade"
+        holdCFrame = nil
+        return
+    end
 
     -- Keep a valid target while its path is active to avoid jitter from
     -- re-ranking nearby tokens every 0.1s. Re-pick immediately when the coin
@@ -989,25 +1092,39 @@ local function decide()
     -- No live safe coin is available: stop the current coin path immediately.
     -- We do not travel to cached positions of coins that have disappeared.
     currentCoin, currentPart = nil, nil
-    cancelFarmMovement()
+    if previousMode ~= "evade" then
+        cancelFarmMovement()
+    end
 
-    local threatDistance = nearestStalkerDistance(hrp.Position)
-    local evadeTrigger = math.max(getFarmSafetyRadius() + 30, cfg.danger * 4, 90)
+    threatDistance = nearestStalkerDistance(hrp.Position)
+    local safetyRadius = getFarmSafetyRadius()
+    -- When no safe coin is currently available, begin escaping before the
+    -- murderer reaches the full safety radius.
+    local evadeTrigger = safetyRadius * 1.25
 
     if threatDistance <= evadeTrigger then
         local shouldChooseNewEscape = previousMode ~= "evade" or not evadeCFrame
         if evadeCFrame then
             local remainingToEscape = (evadeCFrame.Position - hrp.Position).Magnitude
-            if remainingToEscape <= 8 or isDangerous(evadeCFrame.Position, getFarmSafetyRadius()) then
+            local destinationClearance = nearestStalkerDistance(evadeCFrame.Position)
+            local pathFailed = not farmMoveRunning and not farmMoveArrived
+                and os.clock() >= farmMoveRetryAt
+            if remainingToEscape <= 8
+                or destinationClearance < safetyRadius * 1.35
+                or pathFailed then
                 shouldChooseNewEscape = true
             end
         end
         if shouldChooseNewEscape then
+            cancelFarmMovement()
             evadeCFrame = CFrame.new(findEscapePosition(hrp.Position))
         end
         mode = "evade"
         holdCFrame = nil
     else
+        if previousMode == "evade" then
+            cancelFarmMovement()
+        end
         mode = "idle"
         evadeCFrame = nil
         if previousMode ~= "idle" then
@@ -1041,7 +1158,7 @@ end
 end)
 
 --==================================================
--- MOVEMENT (Farm uses collision-aware PathfindingService navigation)
+-- MOVEMENT (Farm uses no-jump, collision-aware PathfindingService navigation)
 --==================================================
 
 local farmHeartbeatErrorShown = false
@@ -1122,13 +1239,19 @@ local function applyPlayerStats()
     local hum = getHumanoid()
     if not hum then return end
 
-    if farmMoveRunning then
+    local farmOwnsMovement = enabled and not murderMovementPriority and not selfStalker
+    if farmOwnsMovement then
         hum.WalkSpeed = getFarmMoveSpeed()
+        hum.UseJumpPower = true
+        hum.JumpPower = 0
+        hum.Jump = false
+        pcall(function() hum.AutoJumpEnabled = false end)
     else
         hum.WalkSpeed = playerCfg.walkSpeed
+        hum.UseJumpPower = true
+        hum.JumpPower = playerCfg.jumpPower
+        pcall(function() hum.AutoJumpEnabled = true end)
     end
-    hum.UseJumpPower = true
-    hum.JumpPower = playerCfg.jumpPower
 end
 
 connect(player.CharacterAdded, function()
@@ -1145,7 +1268,8 @@ connect(player.CharacterAdded, function()
 end)
 
 connect(UserInputService.JumpRequest, function()
-    if not playerCfg.infiniteJump then return end
+    -- Farm never jumps to reach a coin or bypass an obstacle.
+    if enabled or farmMoveRunning or not playerCfg.infiniteJump then return end
     local hum = getHumanoid()
     if hum and hum.Health > 0 then
         hum:ChangeState(Enum.HumanoidStateType.Jumping)
