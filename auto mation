@@ -2,6 +2,7 @@
 -- YOUTUBE: THESMILEY
 --==================================================
 -- Main: Farm, Anti-AFK, and Murder Auto Kill.
+-- Farm path recovery build: robust waypoint distance polling.
 -- Если библиотека не загрузилась, замени LIB_URL.
 
 local LIB_URL = "https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"
@@ -337,7 +338,7 @@ local function finishFarmMove(token, root, humanoid, targetCoin, succeeded, isRe
         farmMoveRetryAt = os.clock() + 1.25
 
         if targetCoin and targetCoin.Parent then
-            unreachableCoinUntil[targetCoin] = os.clock() + 5
+            unreachableCoinUntil[targetCoin] = os.clock() + 2.5
             if currentCoin == targetCoin then
                 currentCoin, currentPart = nil, nil
                 mode = "idle"
@@ -378,7 +379,9 @@ local function moveFarmAlongPath(destination, targetCoin, isReturn)
     end
 
     local distance = (destination - root.Position).Magnitude
-    local sameTarget = farmMoveTarget and (farmMoveTarget - destination).Magnitude <= 2
+    -- Coin models can bob slightly; tolerate small goal movement so the
+    -- Heartbeat loop does not constantly cancel and rebuild an otherwise valid path.
+    local sameTarget = farmMoveTarget and (farmMoveTarget - destination).Magnitude <= 6
         and farmMoveRoot == root
         and farmMoveIsReturn == isReturn
         and farmMoveTargetCoin == targetCoin
@@ -388,7 +391,7 @@ local function moveFarmAlongPath(destination, targetCoin, isReturn)
     end
 
     if sameTarget and farmMoveArrived then
-        if distance <= 5 then
+        if distance <= 7 then
             return true
         end
         farmMoveArrived = false
@@ -500,66 +503,98 @@ local function moveFarmAlongPath(destination, targetCoin, isReturn)
                     local pathSucceeded = routeSafe
 
                     if routeSafe then
-                    local travelledAlongRoute = 0
-                    local previousWaypointPosition = root.Position
-                    for index, waypoint in ipairs(waypoints) do
-                        waypointIndex = index
-                        travelledAlongRoute = travelledAlongRoute + (waypoint.Position - previousWaypointPosition).Magnitude
-                        previousWaypointPosition = waypoint.Position
+                        for index, waypoint in ipairs(waypoints) do
+                            waypointIndex = index
+                            local waypointPosition = waypoint.Position
+                            local segmentDistance = (waypointPosition - root.Position).Magnitude
 
-                        if not isFarmMoveCurrent(token, root, humanoid, isReturn, targetCoin) then
-                            pathSucceeded = false
-                            break
+                            if not isFarmMoveCurrent(token, root, humanoid, isReturn, targetCoin) then
+                                pathSucceeded = false
+                                break
+                            end
+                            if blockedIndex and blockedIndex >= index then
+                                pathSucceeded = false
+                                break
+                            end
+
+                            -- Do not send MoveTo for the first waypoint when it is
+                            -- already at the character's feet. That start node can
+                            -- otherwise produce a false MoveToFinished(false) result.
+                            if segmentDistance > 3.5 then
+                                -- Farm never jumps. Paths requiring a jump are not
+                                -- followed; ComputeAsync uses AgentCanJump=false.
+                                humanoid.Jump = false
+                                humanoid.JumpPower = 0
+                                pcall(function() humanoid.AutoJumpEnabled = false end)
+
+                                local reachedWaypoint = nil
+                                local moveFinishedConn = humanoid.MoveToFinished:Connect(function(reached)
+                                    reachedWaypoint = reached
+                                end)
+
+                                local commandedSpeed = getFarmMoveSpeed(mode == "evade")
+                                humanoid.WalkSpeed = commandedSpeed
+                                humanoid:MoveTo(waypointPosition)
+
+                                -- Poll actual distance as well as MoveToFinished. Some
+                                -- game controllers interrupt MoveToFinished while the
+                                -- character is still making progress, which used to
+                                -- make Farm mark every coin unreachable.
+                                local deadline = os.clock() + math.max(
+                                    segmentDistance / math.max(commandedSpeed, 8) + 12,
+                                    15
+                                )
+                                local bestDistance = segmentDistance
+                                local lastProgressAt = os.clock()
+                                local reissues = 0
+                                local waypointReached = false
+
+                                while isFarmMoveCurrent(token, root, humanoid, isReturn, targetCoin)
+                                    and not (blockedIndex and blockedIndex >= waypointIndex)
+                                    and (not targetCoin or nearestStalkerDistance(waypointPosition) >= getFarmSafetyRadius())
+                                    and (targetCoin or isReturn or nearestStalkerDistance(waypointPosition) >= escapeMinClearance)
+                                    and os.clock() < deadline do
+                                    local remaining = (root.Position - waypointPosition).Magnitude
+                                    if remaining <= 3.5 or reachedWaypoint == true then
+                                        waypointReached = true
+                                        break
+                                    end
+
+                                    if remaining < bestDistance - 0.35 then
+                                        bestDistance = remaining
+                                        lastProgressAt = os.clock()
+                                    elseif os.clock() - lastProgressAt >= 2 then
+                                        -- Re-issue the same waypoint if another local
+                                        -- controller interrupted the active MoveTo.
+                                        if reissues >= 4 then
+                                            break
+                                        end
+                                        humanoid:MoveTo(waypointPosition)
+                                        reissues = reissues + 1
+                                        lastProgressAt = os.clock()
+                                    end
+
+                                    -- Keep speed and no-jump settings active for the
+                                    -- whole segment; the Stepped hook reinforces speed.
+                                    humanoid.WalkSpeed = getFarmMoveSpeed(mode == "evade")
+                                    humanoid.Jump = false
+                                    humanoid.JumpPower = 0
+                                    pcall(function() humanoid.AutoJumpEnabled = false end)
+                                    task.wait(0.05)
+                                end
+
+                                local finalDistance = (root.Position - waypointPosition).Magnitude
+                                if finalDistance <= 4 then
+                                    waypointReached = true
+                                end
+                                pcall(function() moveFinishedConn:Disconnect() end)
+
+                                if not waypointReached or (blockedIndex and blockedIndex >= waypointIndex) then
+                                    pathSucceeded = false
+                                    break
+                                end
+                            end
                         end
-                        if blockedIndex and blockedIndex >= index then
-                            pathSucceeded = false
-                            break
-                        end
-
-                        -- Jumping is deliberately disabled for Farm. Routes that require
-                        -- a jump are rejected by AgentCanJump=false and retried/skipped.
-                        humanoid.Jump = false
-                        humanoid.JumpPower = 0
-                        pcall(function() humanoid.AutoJumpEnabled = false end)
-
-                        local reachedWaypoint = nil
-                        local moveFinishedConn = humanoid.MoveToFinished:Connect(function(reached)
-                            reachedWaypoint = reached
-                        end)
-
-                        -- Use the intended Farm speed for both the command and timeout.
-                        -- Reading WalkSpeed back here can be misleading when the game
-                        -- periodically overwrites the property with its default value.
-                        local commandedSpeed = getFarmMoveSpeed(mode == "evade")
-                        humanoid.WalkSpeed = commandedSpeed
-                        humanoid:MoveTo(waypoint.Position)
-
-                        local segmentDistance = (waypoint.Position - root.Position).Magnitude
-                        local deadline = os.clock() + math.max(segmentDistance / math.max(commandedSpeed, 1) + 5, 5)
-
-                        while isFarmMoveCurrent(token, root, humanoid, isReturn, targetCoin)
-                            and reachedWaypoint == nil
-                            and not (blockedIndex and blockedIndex >= waypointIndex)
-                            and (not targetCoin or nearestStalkerDistance(waypoint.Position) >= getFarmSafetyRadius())
-                            and (targetCoin or isReturn or nearestStalkerDistance(waypoint.Position) >= escapeMinClearance)
-                            and os.clock() < deadline do
-                            -- Reassert the requested speed during every active waypoint.
-                            -- The Stepped listener below also reapplies it immediately
-                            -- before physics, countering game scripts that reset WalkSpeed.
-                            humanoid.WalkSpeed = getFarmMoveSpeed(mode == "evade")
-                            humanoid.Jump = false
-                            humanoid.JumpPower = 0
-                            pcall(function() humanoid.AutoJumpEnabled = false end)
-                            task.wait(0.05)
-                        end
-
-                        pcall(function() moveFinishedConn:Disconnect() end)
-
-                        if reachedWaypoint ~= true or (blockedIndex and blockedIndex >= waypointIndex) then
-                            pathSucceeded = false
-                            break
-                        end
-                    end
                     end -- routeSafe
 
                     pcall(function() pathBlockedConn:Disconnect() end)
@@ -571,7 +606,7 @@ local function moveFarmAlongPath(destination, targetCoin, isReturn)
                         return
                     end
 
-                    if pathSucceeded and (destination - root.Position).Magnitude <= 5 then
+                    if pathSucceeded and (destination - root.Position).Magnitude <= 7 then
                         reachedDestination = true
                         break
                     end
@@ -580,6 +615,89 @@ local function moveFarmAlongPath(destination, targetCoin, isReturn)
 
             if attempt < maxAttempts then
                 task.wait(0.2)
+            end
+        end
+
+        -- Fallback for maps where the navmesh rejects an otherwise clear,
+        -- unobstructed segment (for example, small decorative floor seams).
+        -- This still uses Humanoid:MoveTo and a collision raycast; it never
+        -- CFrame-teleports or passes through a wall. A blocked direct line is
+        -- rejected, leaving the character in place instead of clipping.
+        if not reachedDestination
+            and token == farmMoveToken
+            and isFarmMoveCurrent(token, root, humanoid, isReturn, targetCoin) then
+            local delta = destination - root.Position
+            if delta.Magnitude > 3 then
+                local params = RaycastParams.new()
+                params.FilterType = Enum.RaycastFilterType.Exclude
+                local ignore = { character }
+                local mapCoins = workspace:FindFirstChild("MapCoins", true)
+                if mapCoins then
+                    table.insert(ignore, mapCoins)
+                end
+                params.FilterDescendantsInstances = ignore
+                pcall(function() params.RespectCanCollide = true end)
+
+                local rayOrigin = root.Position + Vector3.new(0, 1.5, 0)
+                local rayTarget = destination + Vector3.new(0, 1.5, 0)
+                local obstruction = workspace:Raycast(rayOrigin, rayTarget - rayOrigin, params)
+                local safeSegment = obstruction == nil
+
+                -- Check clearance along the entire straight segment so this
+                -- fallback cannot cut through a murderer's danger buffer.
+                if safeSegment and not isReturn then
+                    local initialDistance = nearestStalkerDistance(root.Position)
+                    local minimumClearance = targetCoin and getFarmSafetyRadius()
+                        or math.max(initialDistance - 20, 5)
+                    for sample = 0, 10 do
+                        local point = root.Position:Lerp(destination, sample / 10)
+                        if nearestStalkerDistance(point) < minimumClearance then
+                            safeSegment = false
+                            break
+                        end
+                    end
+                end
+
+                if safeSegment then
+                    local reachedWaypoint = nil
+                    local moveFinishedConn = humanoid.MoveToFinished:Connect(function(reached)
+                        reachedWaypoint = reached
+                    end)
+                    humanoid.WalkSpeed = getFarmMoveSpeed(mode == "evade")
+                    humanoid.JumpPower = 0
+                    humanoid.Jump = false
+                    pcall(function() humanoid.AutoJumpEnabled = false end)
+                    humanoid:MoveTo(destination)
+
+                    local deadline = os.clock() + math.max(delta.Magnitude / math.max(getFarmMoveSpeed(mode == "evade"), 8) + 12, 15)
+                    while isFarmMoveCurrent(token, root, humanoid, isReturn, targetCoin)
+                        and os.clock() < deadline
+                        and (root.Position - destination).Magnitude > 5 do
+                        if reachedWaypoint == false then
+                            -- MoveTo can report a premature failure; continue only
+                            -- while the collision-safe direct segment remains clear.
+                            local currentDelta = destination - root.Position
+                            local hit = workspace:Raycast(
+                                root.Position + Vector3.new(0, 1.5, 0),
+                                currentDelta,
+                                params
+                            )
+                            if hit then
+                                break
+                            end
+                        end
+                        humanoid.WalkSpeed = getFarmMoveSpeed(mode == "evade")
+                        humanoid.Jump = false
+                        humanoid.JumpPower = 0
+                        pcall(function() humanoid.AutoJumpEnabled = false end)
+                        task.wait(0.05)
+                    end
+
+                    if (root.Position - destination).Magnitude <= 7 then
+                        reachedDestination = true
+                    end
+                    pcall(function() moveFinishedConn:Disconnect() end)
+                end
             end
         end
 
@@ -792,7 +910,7 @@ task.spawn(function()
 
                 local humanoid = character:FindFirstChildOfClass("Humanoid")
                 local root = character:FindFirstChild("HumanoidRootPart")
-                local healthMarker = character:FindFirstChild("Health")
+                local healthMarker = character:FindFirstChild("Health", true)
                 local hasStalkerBody = character:FindFirstChild("StalkerBody", true) ~= nil
                 local fullyLoaded = now - seen.since >= 2.5
 
