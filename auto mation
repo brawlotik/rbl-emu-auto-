@@ -44,7 +44,7 @@ local player = Players.LocalPlayer
 --==================================================
 
 local cfg = {
-    danger = 25,         -- stalker danger radius (studs)
+    danger = 100,        -- fixed Farm danger radius (studs)
     depth = 6,           -- offset below the coin
 }
 
@@ -240,11 +240,12 @@ local function getFarmMoveSpeed(evading)
     return math.max(baseSpeed * multiplier, 1)
 end
 
--- The previous build used 4x cfg.danger (minimum 100). This raises that
--- effective radius by another factor of four: 16x cfg.danger (minimum 400).
+-- Keep the effective danger radius at 100 studs. The previous 400+ stud
+-- buffer could classify nearly every coin as unsafe and leave Farm idle.
 -- Lobby figures are excluded by the Player.Character-based scanner below.
+local FARM_SAFETY_RADIUS = 100
 local function getFarmSafetyRadius()
-    return math.max((tonumber(cfg.danger) or 25) * 16, 400)
+    return FARM_SAFETY_RADIUS
 end
 
 local function nearestStalkerDistance(pos)
@@ -1005,9 +1006,9 @@ local function findEscapePosition(fromPos)
     -- were 620-900+ studs away at the default radius, often outside the map's
     -- navmesh; Pathfinding then failed and Farm looked permanently stopped.
     local escapeDistances = {
-        math.clamp(safetyRadius * 0.40, 65, 160),
-        math.clamp(safetyRadius * 0.55, 85, 210),
-        math.clamp(safetyRadius * 0.70, 110, 260),
+        110,
+        140,
+        170,
     }
     local bestPosition = fromPos
     local bestClearance = -math.huge
@@ -2569,7 +2570,7 @@ env.StalkerAutomationUnload = unload -- compatibility with older builds
 --==================================================
 
 local DEFAULTS = {
-    danger = cfg.danger,
+    danger = 100,
     depth = cfg.depth,
     walkSpeed = playerCfg.walkSpeed,
     jumpPower = playerCfg.jumpPower,
