@@ -112,6 +112,7 @@ local farmMoveTargetCoin = nil
 local farmMoveBlockedConn = nil
 local farmMoveRetryAt = 0
 local unreachableCoinUntil = setmetatable({}, { __mode = "k" })
+local recentlyVisitedCoinUntil = setmetatable({}, { __mode = "k" })
 local originalCollisions = {}
 local charParts = {}
 local stalkerParts = {}
@@ -191,11 +192,33 @@ end
 
 -- Farm movement uses Roblox pathfinding and Humanoid:MoveTo. Unlike CFrame tweens,
 -- this follows walkable routes, respects solid obstacles, and never enables Farm noclip.
-local FARM_SPEED_MULTIPLIER = 0.5
+local FARM_SPEED_MULTIPLIER = 1.5 -- 3x faster than the previous 0.5x Farm speed
 
 local function getFarmMoveSpeed()
     local baseSpeed = tonumber(playerCfg.walkSpeed) or 16
     return math.max(baseSpeed * FARM_SPEED_MULTIPLIER, 1)
+end
+
+-- Keep Farm well clear of real player-controlled murderers. Lobby statues are
+-- filtered earlier and never enter killerPositions.
+local function getFarmSafetyRadius()
+    return math.max((tonumber(cfg.danger) or 25) * 2.5, 60)
+end
+
+local function nearestStalkerDistance(pos)
+    local nearest = math.huge
+    for i = 1, #killerPositions do
+        local distance = (killerPositions[i] - pos).Magnitude
+        if distance < nearest then
+            nearest = distance
+        end
+    end
+    return nearest
+end
+
+local function isDangerous(pos, radius)
+    local limit = tonumber(radius) or tonumber(cfg.danger) or 25
+    return nearestStalkerDistance(pos) <= limit
 end
 
 local function cancelFarmMovement()
@@ -253,8 +276,14 @@ local function isFarmMoveCurrent(token, root, humanoid, isReturn, targetCoin)
     if not enabled or selfStalker or murderMovementPriority then
         return false
     end
-    if targetCoin and (not targetCoin.Parent or currentCoin ~= targetCoin or mode ~= "coin") then
-        return false
+    if targetCoin then
+        if not targetCoin.Parent or currentCoin ~= targetCoin or mode ~= "coin" then
+            return false
+        end
+        local targetPosition = getPosition(targetCoin)
+        if isDangerous(targetPosition, getFarmSafetyRadius()) then
+            return false
+        end
     end
     return true
 end
@@ -277,6 +306,11 @@ local function finishFarmMove(token, root, humanoid, targetCoin, succeeded, isRe
     if succeeded then
         farmMoveArrived = true
         farmMoveRetryAt = 0
+        if targetCoin then
+            -- Give the pickup/replication a moment, then allow this token again
+            -- only if it is still present and no other safe coin is available.
+            recentlyVisitedCoinUntil[targetCoin] = os.clock() + 1.1
+        end
     else
         farmMoveArrived = false
         -- Keep the failed destination so the Heartbeat loop respects the retry cooldown.
@@ -346,6 +380,9 @@ local function moveFarmAlongPath(destination, targetCoin, isReturn)
         farmMoveIsReturn = isReturn
         farmMoveTargetCoin = targetCoin
         humanoid.WalkSpeed = tonumber(playerCfg.walkSpeed) or 16
+        if targetCoin then
+            recentlyVisitedCoinUntil[targetCoin] = os.clock() + 1.1
+        end
         return true
     end
 
@@ -390,6 +427,21 @@ local function moveFarmAlongPath(destination, targetCoin, isReturn)
             if computeOK and path.Status == Enum.PathStatus.Success then
                 local waypoints = path:GetWaypoints()
                 if #waypoints > 0 then
+                    local routeSafe = true
+                    if targetCoin and #killerPositions > 0 then
+                        local travelled = 0
+                        local previousPosition = root.Position
+                        local keepAway = getFarmSafetyRadius()
+                        for _, checkWaypoint in ipairs(waypoints) do
+                            travelled = travelled + (checkWaypoint.Position - previousPosition).Magnitude
+                            previousPosition = checkWaypoint.Position
+                            if travelled >= 12 and nearestStalkerDistance(checkWaypoint.Position) < keepAway then
+                                routeSafe = false
+                                break
+                            end
+                        end
+                    end
+
                     local blockedIndex = nil
                     local waypointIndex = 1
                     local pathBlockedConn = path.Blocked:Connect(function(index)
@@ -399,10 +451,15 @@ local function moveFarmAlongPath(destination, targetCoin, isReturn)
                     end)
                     farmMoveBlockedConn = pathBlockedConn
 
-                    local pathSucceeded = true
+                    local pathSucceeded = routeSafe
 
+                    if routeSafe then
+                    local travelledAlongRoute = 0
+                    local previousWaypointPosition = root.Position
                     for index, waypoint in ipairs(waypoints) do
                         waypointIndex = index
+                        travelledAlongRoute = travelledAlongRoute + (waypoint.Position - previousWaypointPosition).Magnitude
+                        previousWaypointPosition = waypoint.Position
 
                         if not isFarmMoveCurrent(token, root, humanoid, isReturn, targetCoin) then
                             pathSucceeded = false
@@ -431,8 +488,10 @@ local function moveFarmAlongPath(destination, targetCoin, isReturn)
                         while isFarmMoveCurrent(token, root, humanoid, isReturn, targetCoin)
                             and reachedWaypoint == nil
                             and not (blockedIndex and blockedIndex >= waypointIndex)
+                            and not (targetCoin and travelledAlongRoute >= 12
+                                and nearestStalkerDistance(waypoint.Position) < getFarmSafetyRadius())
                             and os.clock() < deadline do
-                            -- Keep Farm at half the configured WalkSpeed, including while settings change.
+                            -- Keep Farm at 1.5x the configured WalkSpeed, including while settings change.
                             humanoid.WalkSpeed = getFarmMoveSpeed()
                             task.wait(0.05)
                         end
@@ -444,6 +503,7 @@ local function moveFarmAlongPath(destination, targetCoin, isReturn)
                             break
                         end
                     end
+                    end -- routeSafe
 
                     pcall(function() pathBlockedConn:Disconnect() end)
                     if farmMoveBlockedConn == pathBlockedConn then
@@ -697,31 +757,10 @@ task.spawn(function()
     end
 end)
 
-local function isDangerous(pos)
-    for i = 1, #killerPositions do
-        if (killerPositions[i] - pos).Magnitude <= cfg.danger then
-            return true
-        end
-    end
-    return false
-end
-
-
-local function nearestStalkerDistance(pos)
-    local nearest = math.huge
-    for i = 1, #killerPositions do
-        local distance = (killerPositions[i] - pos).Magnitude
-        if distance < nearest then
-            nearest = distance
-        end
-    end
-    return nearest
-end
-
 -- Выбираем направление, в котором точка будет дальше всего от всех известных сталкеров.
 -- Это динамическое уклонение, а не заранее заданная безопасная позиция.
 local function findEscapePosition(fromPos)
-    local escapeDistance = math.min(math.max(cfg.danger * 3, 55), 120)
+    local escapeDistance = math.min(math.max(getFarmSafetyRadius() * 1.5, cfg.danger * 4, 90), 180)
     local bestPosition = fromPos
     local bestClearance = -math.huge
 
@@ -859,7 +898,10 @@ local function pickCoin(fromPos)
     if not mapCoins then return nil end
 
     local now = os.clock()
-    local best, bestDist = nil, nil
+    local keepAway = getFarmSafetyRadius()
+    local best, bestScore = nil, nil
+    local fallback, fallbackScore = nil, nil
+
     for _, coin in ipairs(mapCoins:GetChildren()) do
         local part = getPart(coin)
         if part and part.Parent then
@@ -869,19 +911,38 @@ local function pickCoin(fromPos)
                 blockedUntil = nil
             end
 
+            local visitedUntil = recentlyVisitedCoinUntil[coin]
+            if visitedUntil and visitedUntil <= now then
+                recentlyVisitedCoinUntil[coin] = nil
+                visitedUntil = nil
+            end
+
             if not blockedUntil then
                 local pos = getPosition(coin)
-                if not isDangerous(pos) then
+                local clearance = nearestStalkerDistance(pos)
+                if clearance >= keepAway then
                     local distance = (fromPos - pos).Magnitude
-                    if not bestDist or distance < bestDist then
-                        best, bestDist = coin, distance
+                    -- Prefer a much safer token, while still accounting for travel distance.
+                    -- When no murderer is nearby, clearance is infinite and the nearest token wins.
+                    local safetyBonus = math.min(math.max(clearance - keepAway, 0), 240)
+                    local score = distance - safetyBonus * 0.65
+                    if visitedUntil then
+                        -- Recently reached tokens are a fallback only: choose a different
+                        -- safe token first so Farm keeps moving instead of pausing at one coin.
+                        if not fallbackScore or score < fallbackScore then
+                            fallback, fallbackScore = coin, score
+                        end
+                    elseif not bestScore or score < bestScore then
+                        best, bestScore = coin, score
                     end
                 end
             end
         end
     end
 
-    return best
+    -- If every remaining safe token was just reached, revisit the safest one
+    -- rather than sending Farm toward stale coordinates or an unsafe token.
+    return best or fallback
 end
 
 local function decide()
@@ -895,9 +956,24 @@ local function decide()
 
     local previousMode = mode
 
-    -- Re-scan the live MapCoins list on every Farm decision. Do not keep a
-    -- stale coin target when the game removes tokens from the workspace.
-    local coin = pickCoin(hrp.Position)
+    -- Keep a valid target while its path is active to avoid jitter from
+    -- re-ranking nearby tokens every 0.1s. Re-pick immediately when the coin
+    -- disappears, becomes unsafe, was just reached, or cannot be pathfound.
+    local coin = currentCoin
+    if coin then
+        local blockedUntil = unreachableCoinUntil[coin]
+        local visitedUntil = recentlyVisitedCoinUntil[coin]
+        local stillValid = coin.Parent and getPart(coin)
+            and (not blockedUntil or blockedUntil <= os.clock())
+            and (not visitedUntil or visitedUntil <= os.clock())
+            and not isDangerous(getPosition(coin), getFarmSafetyRadius())
+        if not stillValid then
+            coin = nil
+        end
+    end
+    if not coin then
+        coin = pickCoin(hrp.Position)
+    end
     if coin then
         local part = getPart(coin)
         if part and part.Parent then
@@ -916,13 +992,13 @@ local function decide()
     cancelFarmMovement()
 
     local threatDistance = nearestStalkerDistance(hrp.Position)
-    local evadeTrigger = math.max(cfg.danger * 4, 60)
+    local evadeTrigger = math.max(getFarmSafetyRadius() + 30, cfg.danger * 4, 90)
 
     if threatDistance <= evadeTrigger then
         local shouldChooseNewEscape = previousMode ~= "evade" or not evadeCFrame
         if evadeCFrame then
             local remainingToEscape = (evadeCFrame.Position - hrp.Position).Magnitude
-            if remainingToEscape <= 8 or isDangerous(evadeCFrame.Position) then
+            if remainingToEscape <= 8 or isDangerous(evadeCFrame.Position, getFarmSafetyRadius()) then
                 shouldChooseNewEscape = true
             end
         end
