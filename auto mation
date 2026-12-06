@@ -195,6 +195,8 @@ end
 
 -- Farm follows collision-aware Pathfinding waypoints with normal character
 -- collisions. It never CFrame-tweens, noclips, or jumps over obstacles.
+-- The active WalkSpeed is reasserted on every physics step so game-side resets
+-- do not silently return movement to the default speed mid-route.
 local FARM_SPEED_MULTIPLIER = 4.5
 -- Evasion uses four times the normal Farm speed so the character exits the
 -- danger area quickly while still following collision-aware waypoints.
@@ -525,11 +527,15 @@ local function moveFarmAlongPath(destination, targetCoin, isReturn)
                             reachedWaypoint = reached
                         end)
 
-                        humanoid.WalkSpeed = getFarmMoveSpeed()
+                        -- Use the intended Farm speed for both the command and timeout.
+                        -- Reading WalkSpeed back here can be misleading when the game
+                        -- periodically overwrites the property with its default value.
+                        local commandedSpeed = getFarmMoveSpeed(mode == "evade")
+                        humanoid.WalkSpeed = commandedSpeed
                         humanoid:MoveTo(waypoint.Position)
 
                         local segmentDistance = (waypoint.Position - root.Position).Magnitude
-                        local deadline = os.clock() + math.max(segmentDistance / math.max(humanoid.WalkSpeed, 1) + 3, 3)
+                        local deadline = os.clock() + math.max(segmentDistance / math.max(commandedSpeed, 1) + 5, 5)
 
                         while isFarmMoveCurrent(token, root, humanoid, isReturn, targetCoin)
                             and reachedWaypoint == nil
@@ -537,9 +543,10 @@ local function moveFarmAlongPath(destination, targetCoin, isReturn)
                             and (not targetCoin or nearestStalkerDistance(waypoint.Position) >= getFarmSafetyRadius())
                             and (targetCoin or isReturn or nearestStalkerDistance(waypoint.Position) >= escapeMinClearance)
                             and os.clock() < deadline do
-                            -- Keep coin movement at 4.5x and evasion at 18x WalkSpeed;
-                            -- both continue to use Pathfinding and normal collisions.
-                            humanoid.WalkSpeed = getFarmMoveSpeed()
+                            -- Reassert the requested speed during every active waypoint.
+                            -- The Stepped listener below also reapplies it immediately
+                            -- before physics, countering game scripts that reset WalkSpeed.
+                            humanoid.WalkSpeed = getFarmMoveSpeed(mode == "evade")
                             humanoid.Jump = false
                             humanoid.JumpPower = 0
                             pcall(function() humanoid.AutoJumpEnabled = false end)
@@ -1221,6 +1228,26 @@ connect(RunService.Heartbeat, function()
 end)
 
 connect(RunService.Stepped, function()
+    -- Reapply Farm's requested speed immediately before physics on every frame.
+    -- Some game controllers reset Humanoid.WalkSpeed to their default repeatedly;
+    -- doing this only when a path starts is not enough in those games.
+    if enabled and farmMoveRunning and not murderMovementPriority and not selfStalker then
+        local hum = farmMoveHumanoid
+        if not hum or not hum.Parent then
+            hum = getHumanoid()
+        end
+        if hum and hum.Parent and hum.Health > 0 then
+            local desiredSpeed = getFarmMoveSpeed(mode == "evade")
+            if math.abs(hum.WalkSpeed - desiredSpeed) > 0.05 then
+                hum.WalkSpeed = desiredSpeed
+            end
+            hum.UseJumpPower = true
+            hum.JumpPower = 0
+            hum.Jump = false
+            pcall(function() hum.AutoJumpEnabled = false end)
+        end
+    end
+
     -- Farm must always keep normal character collisions so pathfinding cannot
     -- move through walls. Manual Player Noclip is suspended while Farm owns movement.
     local farmOwnsMovement = enabled or farmMoveRunning or farmMoveIsReturn
