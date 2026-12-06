@@ -112,6 +112,8 @@ local farmMoveIsReturn = false
 local farmMoveTargetCoin = nil
 local farmMoveBlockedConn = nil
 local farmMoveRetryAt = 0
+local farmMoveLastProgressPosition = nil
+local farmMoveLastProgressAt = 0
 local unreachableCoinUntil = setmetatable({}, { __mode = "k" })
 local recentlyVisitedCoinUntil = setmetatable({}, { __mode = "k" })
 -- Track the active MapCoins folder/count so a new round can clear stale path
@@ -275,6 +277,8 @@ local function cancelFarmMovement()
     farmMoveIsReturn = false
     farmMoveTargetCoin = nil
     farmMoveRetryAt = 0
+    farmMoveLastProgressPosition = nil
+    farmMoveLastProgressAt = 0
 
     if humanoid and humanoid.Parent then
         pcall(function()
@@ -343,6 +347,8 @@ local function finishFarmMove(token, root, humanoid, targetCoin, succeeded, isRe
     end
 
     farmMoveRunning = false
+    farmMoveLastProgressPosition = nil
+    farmMoveLastProgressAt = 0
     farmMoveRoot = root
     farmMoveHumanoid = humanoid
     farmMoveIsReturn = isReturn
@@ -361,7 +367,7 @@ local function finishFarmMove(token, root, humanoid, targetCoin, succeeded, isRe
         farmMoveRetryAt = os.clock() + 1.25
 
         if targetCoin and targetCoin.Parent then
-            unreachableCoinUntil[targetCoin] = os.clock() + 2.5
+            unreachableCoinUntil[targetCoin] = os.clock() + 1.5
             if currentCoin == targetCoin then
                 currentCoin, currentPart = nil, nil
                 mode = "idle"
@@ -453,6 +459,8 @@ local function moveFarmAlongPath(destination, targetCoin, isReturn)
     farmMoveIsReturn = isReturn
     farmMoveTargetCoin = targetCoin
     farmMoveArrived = false
+    farmMoveLastProgressPosition = root.Position
+    farmMoveLastProgressAt = os.clock()
 
     local moveSpeed = getFarmMoveSpeed()
     humanoid.WalkSpeed = moveSpeed
@@ -462,6 +470,7 @@ local function moveFarmAlongPath(destination, targetCoin, isReturn)
 
     task.spawn(function()
         local reachedDestination = false
+        local workerOK, workerError = xpcall(function()
         local maxAttempts = 3
         local agentRadius = math.max((root.Size.X or 2) * 0.5, 1.5)
         local agentHeight = math.max(root.Size.Y + humanoid.HipHeight, 5)
@@ -727,7 +736,20 @@ local function moveFarmAlongPath(destination, targetCoin, isReturn)
         if token ~= farmMoveToken then
             return
         end
-        finishFarmMove(token, root, humanoid, targetCoin, reachedDestination, isReturn)
+        end, function(err)
+            return tostring(err)
+        end)
+
+        -- Always release the active-route state after every worker exit.
+        -- Without this finalizer, an early return could leave farmMoveRunning
+        -- true forever, preventing the next coin route from being started.
+        if token ~= farmMoveToken then
+            return
+        end
+        if not workerOK then
+            warn("[YouTube: TheSmiley] Farm path worker error:", workerError)
+        end
+        finishFarmMove(token, root, humanoid, targetCoin, workerOK and reachedDestination, isReturn)
     end)
 
     return true
@@ -1192,6 +1214,9 @@ local function decide()
     local mapCoinCount = mapCoins and #mapCoins:GetChildren() or 0
     local mapChanged = mapCoins ~= trackedMapCoinsFolder
         or (trackedMapCoinCount == 0 and mapCoinCount > 0)
+    local coinsAddedToSameFolder = mapCoins ~= nil
+        and mapCoins == trackedMapCoinsFolder
+        and mapCoinCount > trackedMapCoinCount
 
     if mapChanged then
         trackedMapCoinsFolder = mapCoins
@@ -1202,6 +1227,9 @@ local function decide()
         holdCFrame = nil
         cancelFarmMovement()
         mode = "idle"
+    elseif coinsAddedToSameFolder then
+        table.clear(unreachableCoinUntil)
+        table.clear(recentlyVisitedCoinUntil)
     end
     trackedMapCoinCount = mapCoinCount
 
@@ -1211,6 +1239,29 @@ local function decide()
         currentCoin, currentPart = nil, nil
         mode = "idle"
         return
+    end
+
+    -- Watchdog: after 7.5 seconds without physical progress, abandon the
+    -- stale MoveTo/path worker and let the next scan select another safe coin.
+    if farmMoveRunning and farmMoveRoot == hrp then
+        local now = os.clock()
+        local lastPosition = farmMoveLastProgressPosition
+        if not lastPosition or (hrp.Position - lastPosition).Magnitude >= 0.9 then
+            farmMoveLastProgressPosition = hrp.Position
+            farmMoveLastProgressAt = now
+        elseif now - farmMoveLastProgressAt >= 7.5 then
+            local stalledCoin = farmMoveTargetCoin
+            if stalledCoin and stalledCoin.Parent then
+                unreachableCoinUntil[stalledCoin] = now + 1.5
+            end
+            if currentCoin == stalledCoin then
+                currentCoin, currentPart = nil, nil
+            end
+            cancelFarmMovement()
+            if mode == "coin" then
+                mode = "idle"
+            end
+        end
     end
 
     local previousMode = mode
