@@ -114,6 +114,10 @@ local farmMoveBlockedConn = nil
 local farmMoveRetryAt = 0
 local unreachableCoinUntil = setmetatable({}, { __mode = "k" })
 local recentlyVisitedCoinUntil = setmetatable({}, { __mode = "k" })
+-- Track the active MapCoins folder/count so a new round can clear stale path
+-- failures and visited-token cooldowns even when the game reuses the folder.
+local trackedMapCoinsFolder = nil
+local trackedMapCoinCount = -1
 local originalCollisions = {}
 local charParts = {}
 local stalkerParts = {}
@@ -186,6 +190,25 @@ local function getPosition(obj)
     end
     local p = getPart(obj)
     return p and p.Position or Vector3.zero
+end
+
+-- Missing Health is only a role clue after the round has actually replicated
+-- at least one living player's Health marker. During intermission/round swaps,
+-- the game temporarily removes character children; treating that as Murderer
+-- would permanently steal movement priority from Farm.
+local function hasLivingHealthMarkerEvidence()
+    for _, candidate in ipairs(Players:GetPlayers()) do
+        local character = candidate.Character
+        if character and character.Parent then
+            local humanoid = character:FindFirstChildOfClass("Humanoid")
+            local root = character:FindFirstChild("HumanoidRootPart")
+            local healthMarker = character:FindFirstChild("Health")
+            if humanoid and humanoid.Health > 0 and root and healthMarker then
+                return true
+            end
+        end
+    end
+    return false
 end
 
 local function stopMotion(hrp)
@@ -888,8 +911,9 @@ connect(workspace.DescendantRemoving, function(obj)
 end)
 
 -- Refresh murderer positions from actual Player.Character models every 0.1s.
--- The role rule matches the Murder Auto Kill detector: HumanoidRootPart is
--- present for both roles; living innocent players have a direct Health marker.
+-- Missing Health is not treated as a role until the round's Health markers
+-- have appeared on at least one living character. This prevents intermission
+-- and second-round character resets from locking Farm in the murderer state.
 task.spawn(function()
     local lastRescan = os.clock()
 
@@ -897,6 +921,7 @@ task.spawn(function()
         local now = os.clock()
         local localCharacter = player.Character
         local isSelf = false
+        local roundRoleReady = hasLivingHealthMarkerEvidence()
         table.clear(killerPositions)
 
         for _, plr in ipairs(Players:GetPlayers()) do
@@ -910,12 +935,13 @@ task.spawn(function()
 
                 local humanoid = character:FindFirstChildOfClass("Humanoid")
                 local root = character:FindFirstChild("HumanoidRootPart")
-                local healthMarker = character:FindFirstChild("Health", true)
+                local healthMarker = character:FindFirstChild("Health")
                 local hasStalkerBody = character:FindFirstChild("StalkerBody", true) ~= nil
                 local fullyLoaded = now - seen.since >= 2.5
 
                 if humanoid and humanoid.Health > 0 and root and root:IsA("BasePart") then
-                    local isMurderer = hasStalkerBody or (fullyLoaded and healthMarker == nil)
+                    local isMurderer = hasStalkerBody
+                        or (roundRoleReady and fullyLoaded and healthMarker == nil)
                     if plr == player or character == localCharacter then
                         isSelf = isMurderer
                     elseif isMurderer then
@@ -931,8 +957,6 @@ task.spawn(function()
 
         selfStalker = isSelf
 
-        -- Keep the decoration filter/rescan: static lobby figures are hidden locally,
-        -- but only real Player.Character models above are treated as threats.
         if now - lastRescan > 3 then
             lastRescan = now
             rescanStalkers()
@@ -948,10 +972,13 @@ local function findEscapePosition(fromPos)
     local safetyRadius = getFarmSafetyRadius()
     -- Never cap this distance below the danger radius. The old 180-stud cap
     -- could place the escape point inside the new, much larger safety buffer.
+    -- Keep escape goals inside a realistic playable area. The previous goals
+    -- were 620-900+ studs away at the default radius, often outside the map's
+    -- navmesh; Pathfinding then failed and Farm looked permanently stopped.
     local escapeDistances = {
-        safetyRadius * 1.55,
-        safetyRadius * 1.9,
-        safetyRadius * 2.25,
+        math.clamp(safetyRadius * 0.35, 55, 140),
+        math.clamp(safetyRadius * 0.50, 75, 190),
+        math.clamp(safetyRadius * 0.65, 95, 240),
     }
     local bestPosition = fromPos
     local bestClearance = -math.huge
@@ -1016,6 +1043,22 @@ end
 local function onCharacter(char)
     cancelFarmMovement()
     cancelFarmReturnMovement()
+
+    -- A new round may reuse the LocalPlayer or replace its character. Drop all
+    -- old role/movement state so a previous round cannot keep Farm paused.
+    selfStalker = false
+    murderMovementPriority = false
+    table.clear(killerPositions)
+    farmRoleSeen[player] = nil
+    currentCoin, currentPart = nil, nil
+    mode = "idle"
+    holdCFrame = nil
+    evadeCFrame = nil
+    table.clear(unreachableCoinUntil)
+    table.clear(recentlyVisitedCoinUntil)
+    trackedMapCoinsFolder = nil
+    trackedMapCoinCount = -1
+
     table.clear(charParts)
     table.clear(originalCollisions)
 
@@ -1035,11 +1078,7 @@ local function onCharacter(char)
         end
     end)
 
-    currentCoin, currentPart = nil, nil
-    mode = "idle"
     homeCFrame = nil
-    holdCFrame = nil
-    evadeCFrame = nil
 end
 
 if player.Character then
@@ -1149,6 +1188,23 @@ local function pickCoin(fromPos)
 end
 
 local function decide()
+    local mapCoins = findMapCoinsFolder()
+    local mapCoinCount = mapCoins and #mapCoins:GetChildren() or 0
+    local mapChanged = mapCoins ~= trackedMapCoinsFolder
+        or (trackedMapCoinCount == 0 and mapCoinCount > 0)
+
+    if mapChanged then
+        trackedMapCoinsFolder = mapCoins
+        table.clear(unreachableCoinUntil)
+        table.clear(recentlyVisitedCoinUntil)
+        currentCoin, currentPart = nil, nil
+        evadeCFrame = nil
+        holdCFrame = nil
+        cancelFarmMovement()
+        mode = "idle"
+    end
+    trackedMapCoinCount = mapCoinCount
+
     local hrp = getHRP()
     if not hrp then
         cancelFarmMovement()
@@ -1278,7 +1334,7 @@ end
             end
         end
 
-        task.wait(0.1)
+        task.wait(0.08)
     end
 end)
 
@@ -2073,6 +2129,16 @@ setEnabled = function(value)
     if value then
         cancelFarmReturnMovement()
         cancelFarmMovement()
+        currentCoin, currentPart = nil, nil
+        mode = "idle"
+        holdCFrame = nil
+        evadeCFrame = nil
+        table.clear(unreachableCoinUntil)
+        table.clear(recentlyVisitedCoinUntil)
+        trackedMapCoinsFolder = nil
+        trackedMapCoinCount = -1
+        local root = getHRP()
+        homeCFrame = root and root.CFrame or nil
         return
     end
 
@@ -2504,8 +2570,9 @@ local function getPlayerRoleCode(plr)
         return "murderer"
     end
 
-    -- HumanoidRootPart is required for both role detection and target positioning.
-    -- Wait for the character to finish replicating before interpreting missing Health.
+    -- HumanoidRootPart is required for role detection and target positioning.
+    -- Wait for the character and the round's role markers to replicate before
+    -- interpreting missing Health as a murderer role.
     if not humanoid or not root or now - seen.since < 2.5 then
         return "loading"
     end
@@ -2517,8 +2584,14 @@ local function getPlayerRoleCode(plr)
         return "innocent"
     end
 
-    -- In this game, the user's observed marker is: regular players have Health;
-    -- the murderer has HumanoidRootPart but no Health child.
+    -- During intermission/round loading all players may temporarily lack Health.
+    -- In that case remain in loading/unknown instead of stealing Farm movement.
+    if not hasLivingHealthMarkerEvidence() then
+        return "loading"
+    end
+
+    -- Once at least one living role marker is present, a fully loaded character
+    -- without Health is treated as a suspected murderer.
     return "suspectedMurderer"
 end
 
