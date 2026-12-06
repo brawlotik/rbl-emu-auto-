@@ -120,6 +120,11 @@ local recentlyVisitedCoinUntil = setmetatable({}, { __mode = "k" })
 -- failures and visited-token cooldowns even when the game reuses the folder.
 local trackedMapCoinsFolder = nil
 local trackedMapCoinCount = -1
+-- Recovery guards: prevent temporary cooldowns or a stale reached coin from
+-- leaving Farm idle when live safe coins are still present.
+local farmNoTargetSince = nil
+local farmLastRecoveryAt = 0
+local farmTargetContactSince = nil
 local originalCollisions = {}
 local charParts = {}
 local stalkerParts = {}
@@ -367,7 +372,7 @@ local function finishFarmMove(token, root, humanoid, targetCoin, succeeded, isRe
         farmMoveRetryAt = os.clock() + 1.25
 
         if targetCoin and targetCoin.Parent then
-            unreachableCoinUntil[targetCoin] = os.clock() + 1.5
+            unreachableCoinUntil[targetCoin] = os.clock() + 8
             if currentCoin == targetCoin then
                 currentCoin, currentPart = nil, nil
                 mode = "idle"
@@ -923,6 +928,8 @@ connect(workspace.DescendantRemoving, function(obj)
         if related then
             cancelFarmMovement()
             currentCoin, currentPart = nil, nil
+            farmTargetContactSince = nil
+            farmNoTargetSince = nil
             if mode == "coin" then
                 mode = "idle"
                 local hrp = getHRP()
@@ -1078,6 +1085,9 @@ local function onCharacter(char)
     evadeCFrame = nil
     table.clear(unreachableCoinUntil)
     table.clear(recentlyVisitedCoinUntil)
+    farmNoTargetSince = nil
+    farmTargetContactSince = nil
+    farmLastRecoveryAt = 0
     trackedMapCoinsFolder = nil
     trackedMapCoinCount = -1
 
@@ -1157,14 +1167,13 @@ local function getCoinApproachPosition(coin)
     return coinPosition + Vector3.new(0, standingOffset, 0)
 end
 
-local function pickCoin(fromPos)
+local function pickCoin(fromPos, ignoreUnreachableCooldown)
     local mapCoins = findMapCoinsFolder()
     if not mapCoins then return nil end
 
     local now = os.clock()
     local keepAway = getFarmSafetyRadius()
     local best, bestScore = nil, nil
-    local fallback, fallbackScore = nil, nil
 
     for _, coin in ipairs(mapCoins:GetChildren()) do
         local part = getPart(coin)
@@ -1181,22 +1190,18 @@ local function pickCoin(fromPos)
                 visitedUntil = nil
             end
 
-            if not blockedUntil then
+            -- Do not immediately revisit a token just reached. Unlike the old
+            -- fallback behavior, an all-visited pool now waits for the short
+            -- visit cooldown instead of camping on the last token.
+            local routeCooldownClear = ignoreUnreachableCooldown or not blockedUntil
+            if routeCooldownClear and not visitedUntil then
                 local pos = getPosition(coin)
                 local clearance = nearestStalkerDistance(pos)
                 if clearance >= keepAway then
                     local distance = (fromPos - pos).Magnitude
-                    -- Prefer a much safer token, while still accounting for travel distance.
-                    -- When no murderer is nearby, clearance is infinite and the nearest token wins.
                     local safetyBonus = math.min(math.max(clearance - keepAway, 0), 240)
                     local score = distance - safetyBonus * 0.65
-                    if visitedUntil then
-                        -- Recently reached tokens are a fallback only: choose a different
-                        -- safe token first so Farm keeps moving instead of pausing at one coin.
-                        if not fallbackScore or score < fallbackScore then
-                            fallback, fallbackScore = coin, score
-                        end
-                    elseif not bestScore or score < bestScore then
+                    if not bestScore or score < bestScore then
                         best, bestScore = coin, score
                     end
                 end
@@ -1204,9 +1209,7 @@ local function pickCoin(fromPos)
         end
     end
 
-    -- If every remaining safe token was just reached, revisit the safest one
-    -- rather than sending Farm toward stale coordinates or an unsafe token.
-    return best or fallback
+    return best
 end
 
 local function decide()
@@ -1214,22 +1217,41 @@ local function decide()
     local mapCoinCount = mapCoins and #mapCoins:GetChildren() or 0
     local mapChanged = mapCoins ~= trackedMapCoinsFolder
         or (trackedMapCoinCount == 0 and mapCoinCount > 0)
-    local coinsAddedToSameFolder = mapCoins ~= nil
+    local coinCountChanged = mapCoins ~= nil
         and mapCoins == trackedMapCoinsFolder
-        and mapCoinCount > trackedMapCoinCount
+        and trackedMapCoinCount >= 0
+        and mapCoinCount ~= trackedMapCoinCount
 
     if mapChanged then
         trackedMapCoinsFolder = mapCoins
         table.clear(unreachableCoinUntil)
         table.clear(recentlyVisitedCoinUntil)
         currentCoin, currentPart = nil, nil
+        farmNoTargetSince = nil
+        farmTargetContactSince = nil
         evadeCFrame = nil
         holdCFrame = nil
         cancelFarmMovement()
         mode = "idle"
-    elseif coinsAddedToSameFolder then
-        table.clear(unreachableCoinUntil)
-        table.clear(recentlyVisitedCoinUntil)
+    elseif coinCountChanged then
+        -- A coin removal/spawn is a real map update. Drop stale cooldown entries
+        -- so a reused MapCoins folder cannot accumulate exclusions across rounds.
+        for coin in pairs(unreachableCoinUntil) do
+            if not coin or not coin.Parent or not coin:IsDescendantOf(mapCoins) then
+                unreachableCoinUntil[coin] = nil
+            end
+        end
+        for coin in pairs(recentlyVisitedCoinUntil) do
+            if not coin or not coin.Parent or not coin:IsDescendantOf(mapCoins) then
+                recentlyVisitedCoinUntil[coin] = nil
+            end
+        end
+        if currentCoin and (not currentCoin.Parent or not currentCoin:IsDescendantOf(mapCoins)) then
+            cancelFarmMovement()
+            currentCoin, currentPart = nil, nil
+            farmTargetContactSince = nil
+            mode = "idle"
+        end
     end
     trackedMapCoinCount = mapCoinCount
 
@@ -1237,8 +1259,31 @@ local function decide()
     if not hrp then
         cancelFarmMovement()
         currentCoin, currentPart = nil, nil
+        farmTargetContactSince = nil
+        farmNoTargetSince = nil
         mode = "idle"
         return
+    end
+
+    -- If the character has reached a token but the game has not removed it,
+    -- don't camp on the same instance forever. Try it briefly, then cool it down
+    -- and let the scanner choose another live safe token.
+    if mode == "coin" and currentCoin and currentCoin.Parent and farmMoveArrived then
+        local part = currentPart or getPart(currentCoin)
+        if part and part.Parent and (hrp.Position - part.Position).Magnitude <= 14 then
+            farmTargetContactSince = farmTargetContactSince or os.clock()
+            if os.clock() - farmTargetContactSince >= 2.5 then
+                unreachableCoinUntil[currentCoin] = os.clock() + 8
+                currentCoin, currentPart = nil, nil
+                farmTargetContactSince = nil
+                cancelFarmMovement()
+                mode = "idle"
+            end
+        else
+            farmTargetContactSince = nil
+        end
+    else
+        farmTargetContactSince = nil
     end
 
     -- Watchdog: after 7.5 seconds without physical progress, abandon the
@@ -1252,7 +1297,7 @@ local function decide()
         elseif now - farmMoveLastProgressAt >= 7.5 then
             local stalledCoin = farmMoveTargetCoin
             if stalledCoin and stalledCoin.Parent then
-                unreachableCoinUntil[stalledCoin] = now + 1.5
+                unreachableCoinUntil[stalledCoin] = now + 8
             end
             if currentCoin == stalledCoin then
                 currentCoin, currentPart = nil, nil
@@ -1298,9 +1343,15 @@ local function decide()
     if coin then
         local blockedUntil = unreachableCoinUntil[coin]
         local visitedUntil = recentlyVisitedCoinUntil[coin]
+        -- A reached coin must remain the active target briefly so the touch
+        -- pickup can replicate. The visit cooldown only prevents selecting it
+        -- again after we have moved on; it must not cancel the pickup attempt.
+        local isCurrentReachedTarget = farmMoveArrived and farmMoveTargetCoin == coin
+        local visitCooldownClear = not visitedUntil or visitedUntil <= os.clock()
+            or isCurrentReachedTarget
         local stillValid = coin.Parent and getPart(coin)
             and (not blockedUntil or blockedUntil <= os.clock())
-            and (not visitedUntil or visitedUntil <= os.clock())
+            and visitCooldownClear
             and not isDangerous(getPosition(coin), getFarmSafetyRadius())
         if not stillValid then
             coin = nil
@@ -1309,7 +1360,9 @@ local function decide()
     if not coin then
         coin = pickCoin(hrp.Position)
     end
+
     if coin then
+        farmNoTargetSince = nil
         local part = getPart(coin)
         if part and part.Parent then
             currentCoin = coin
@@ -1318,6 +1371,30 @@ local function decide()
             holdCFrame = nil
             evadeCFrame = nil
             return
+        end
+    else
+        -- When every still-live safe coin is temporarily unreachable, retry
+        -- those routes periodically. Recent-visit cooldowns remain respected,
+        -- and the murderer safety-radius check is never bypassed.
+        farmNoTargetSince = farmNoTargetSince or os.clock()
+        local now = os.clock()
+        if mapCoinCount > 0 and now - farmNoTargetSince >= 8
+            and now - farmLastRecoveryAt >= 8 then
+            farmLastRecoveryAt = now
+            table.clear(unreachableCoinUntil)
+            coin = pickCoin(hrp.Position, true)
+            if coin then
+                farmNoTargetSince = nil
+                local part = getPart(coin)
+                if part and part.Parent then
+                    currentCoin = coin
+                    currentPart = part
+                    mode = "coin"
+                    holdCFrame = nil
+                    evadeCFrame = nil
+                    return
+                end
+            end
         end
     end
 
@@ -2186,6 +2263,9 @@ setEnabled = function(value)
         evadeCFrame = nil
         table.clear(unreachableCoinUntil)
         table.clear(recentlyVisitedCoinUntil)
+        farmNoTargetSince = nil
+        farmTargetContactSince = nil
+        farmLastRecoveryAt = 0
         trackedMapCoinsFolder = nil
         trackedMapCoinCount = -1
         local root = getHRP()
@@ -2197,6 +2277,8 @@ setEnabled = function(value)
     local returnCFrame = homeCFrame
 
     currentCoin, currentPart = nil, nil
+    farmNoTargetSince = nil
+    farmTargetContactSince = nil
     evadeCFrame = nil
     cancelFarmMovement()
 
