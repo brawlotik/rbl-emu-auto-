@@ -1005,9 +1005,9 @@ local function findEscapePosition(fromPos)
     -- were 620-900+ studs away at the default radius, often outside the map's
     -- navmesh; Pathfinding then failed and Farm looked permanently stopped.
     local escapeDistances = {
-        math.clamp(safetyRadius * 0.35, 55, 140),
-        math.clamp(safetyRadius * 0.50, 75, 190),
-        math.clamp(safetyRadius * 0.65, 95, 240),
+        math.clamp(safetyRadius * 0.40, 65, 160),
+        math.clamp(safetyRadius * 0.55, 85, 210),
+        math.clamp(safetyRadius * 0.70, 110, 260),
     }
     local bestPosition = fromPos
     local bestClearance = -math.huge
@@ -1322,22 +1322,36 @@ local function decide()
     -- If a real murderer enters the safety buffer, cancel the coin route and
     -- choose an escape route first. This takes priority over every coin target.
     if threatDistance <= getFarmSafetyRadius() then
+        -- A nearby murderer temporarily takes priority over coin collection.
+        -- Escape is intentionally performed in short, chained path segments:
+        -- do not cancel an intermediate segment just because it has not cleared
+        -- the full safety radius yet. Re-selecting every scan used to cancel
+        -- MoveTo repeatedly, making Farm appear frozen as soon as a murderer spawned.
         currentCoin, currentPart = nil, nil
-        if previousMode ~= "evade" or not evadeCFrame then
-            cancelFarmMovement()
-            evadeCFrame = CFrame.new(findEscapePosition(hrp.Position))
-        else
+        farmTargetContactSince = nil
+
+        local shouldChooseNewEscape = previousMode ~= "evade" or not evadeCFrame
+        if evadeCFrame then
             local remainingToEscape = (evadeCFrame.Position - hrp.Position).Magnitude
-            local destinationClearance = nearestStalkerDistance(evadeCFrame.Position)
-            local pathFailed = not farmMoveRunning and not farmMoveArrived
+            local sameEscapeTarget = farmMoveTarget
+                and (farmMoveTarget - evadeCFrame.Position).Magnitude <= 6
+            local pathFailed = sameEscapeTarget
+                and not farmMoveRunning
+                and not farmMoveArrived
                 and os.clock() >= farmMoveRetryAt
-            if remainingToEscape <= 8
-                or destinationClearance < getFarmSafetyRadius() * 1.35
-                or pathFailed then
-                cancelFarmMovement()
-                evadeCFrame = CFrame.new(findEscapePosition(hrp.Position))
+
+            -- Finish the current segment before choosing the next one. If a
+            -- route really failed, retry with a newly selected direction.
+            if remainingToEscape <= 8 or farmMoveArrived or pathFailed then
+                shouldChooseNewEscape = true
             end
         end
+
+        if shouldChooseNewEscape then
+            cancelFarmMovement()
+            evadeCFrame = CFrame.new(findEscapePosition(hrp.Position))
+        end
+
         mode = "evade"
         holdCFrame = nil
         return
@@ -1420,15 +1434,19 @@ local function decide()
     local evadeTrigger = safetyRadius * 1.25
 
     if threatDistance <= evadeTrigger then
+        -- No safe coin is available yet. Continue fleeing in chained segments;
+        -- an intermediate waypoint is expected to remain inside the danger
+        -- radius, so its clearance must not cancel the active route.
         local shouldChooseNewEscape = previousMode ~= "evade" or not evadeCFrame
         if evadeCFrame then
             local remainingToEscape = (evadeCFrame.Position - hrp.Position).Magnitude
-            local destinationClearance = nearestStalkerDistance(evadeCFrame.Position)
-            local pathFailed = not farmMoveRunning and not farmMoveArrived
+            local sameEscapeTarget = farmMoveTarget
+                and (farmMoveTarget - evadeCFrame.Position).Magnitude <= 6
+            local pathFailed = sameEscapeTarget
+                and not farmMoveRunning
+                and not farmMoveArrived
                 and os.clock() >= farmMoveRetryAt
-            if remainingToEscape <= 8
-                or destinationClearance < safetyRadius * 1.35
-                or pathFailed then
+            if remainingToEscape <= 8 or farmMoveArrived or pathFailed then
                 shouldChooseNewEscape = true
             end
         end
