@@ -2,7 +2,7 @@
 -- YOUTUBE: THESMILEY
 --==================================================
 -- Main: Farm, Anti-AFK, and Murder Auto Kill.
--- Farm path recovery build: robust waypoint distance polling.
+-- Continuous coin retry build: rotate to another live coin when the active pool is exhausted.
 -- Если библиотека не загрузилась, замени LIB_URL.
 
 local LIB_URL = "https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"
@@ -372,7 +372,7 @@ local function finishFarmMove(token, root, humanoid, targetCoin, succeeded, isRe
         farmMoveRetryAt = os.clock() + 1.25
 
         if targetCoin and targetCoin.Parent then
-            unreachableCoinUntil[targetCoin] = os.clock() + 8
+            unreachableCoinUntil[targetCoin] = os.clock() + 1.5
             if currentCoin == targetCoin then
                 currentCoin, currentPart = nil, nil
                 mode = "idle"
@@ -1174,6 +1174,7 @@ local function pickCoin(fromPos, ignoreUnreachableCooldown)
     local now = os.clock()
     local keepAway = getFarmSafetyRadius()
     local best, bestScore = nil, nil
+    local fallback, fallbackScore = nil, nil
 
     for _, coin in ipairs(mapCoins:GetChildren()) do
         local part = getPart(coin)
@@ -1190,26 +1191,32 @@ local function pickCoin(fromPos, ignoreUnreachableCooldown)
                 visitedUntil = nil
             end
 
-            -- Do not immediately revisit a token just reached. Unlike the old
-            -- fallback behavior, an all-visited pool now waits for the short
-            -- visit cooldown instead of camping on the last token.
             local routeCooldownClear = ignoreUnreachableCooldown or not blockedUntil
-            if routeCooldownClear and not visitedUntil then
+            if routeCooldownClear then
                 local pos = getPosition(coin)
                 local clearance = nearestStalkerDistance(pos)
                 if clearance >= keepAway then
                     local distance = (fromPos - pos).Magnitude
                     local safetyBonus = math.min(math.max(clearance - keepAway, 0), 240)
                     local score = distance - safetyBonus * 0.65
-                    if not bestScore or score < bestScore then
-                        best, bestScore = coin, score
+
+                    if not visitedUntil then
+                        if not bestScore or score < bestScore then
+                            best, bestScore = coin, score
+                        end
+                    elseif coin ~= currentCoin then
+                        -- If all unvisited coins are gone, prefer a different recent
+                        -- coin over waiting forever. Never relax the murderer radius.
+                        if not fallbackScore or score < fallbackScore then
+                            fallback, fallbackScore = coin, score
+                        end
                     end
                 end
             end
         end
     end
 
-    return best
+    return best or fallback
 end
 
 local function decide()
@@ -1273,7 +1280,7 @@ local function decide()
         if part and part.Parent and (hrp.Position - part.Position).Magnitude <= 14 then
             farmTargetContactSince = farmTargetContactSince or os.clock()
             if os.clock() - farmTargetContactSince >= 2.5 then
-                unreachableCoinUntil[currentCoin] = os.clock() + 8
+                recentlyVisitedCoinUntil[currentCoin] = os.clock() + 1.1
                 currentCoin, currentPart = nil, nil
                 farmTargetContactSince = nil
                 cancelFarmMovement()
@@ -1297,7 +1304,7 @@ local function decide()
         elseif now - farmMoveLastProgressAt >= 7.5 then
             local stalledCoin = farmMoveTargetCoin
             if stalledCoin and stalledCoin.Parent then
-                unreachableCoinUntil[stalledCoin] = now + 8
+                unreachableCoinUntil[stalledCoin] = now + 1.5
             end
             if currentCoin == stalledCoin then
                 currentCoin, currentPart = nil, nil
@@ -1373,13 +1380,14 @@ local function decide()
             return
         end
     else
-        -- When every still-live safe coin is temporarily unreachable, retry
-        -- those routes periodically. Recent-visit cooldowns remain respected,
-        -- and the murderer safety-radius check is never bypassed.
+        -- When all currently eligible coins are temporarily unavailable, retry
+        -- quickly. A recently visited safe coin is a fallback so Farm never
+        -- remains idle just because every token has been seen once. This fallback
+        -- only uses live instances that still exist in MapCoins; it never uses stale positions.
         farmNoTargetSince = farmNoTargetSince or os.clock()
         local now = os.clock()
-        if mapCoinCount > 0 and now - farmNoTargetSince >= 8
-            and now - farmLastRecoveryAt >= 8 then
+        if mapCoinCount > 0 and now - farmNoTargetSince >= 1.25
+            and now - farmLastRecoveryAt >= 1.25 then
             farmLastRecoveryAt = now
             table.clear(unreachableCoinUntil)
             coin = pickCoin(hrp.Position, true)
