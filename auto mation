@@ -159,6 +159,12 @@ local function getHRP()
     return char and char:FindFirstChild("HumanoidRootPart")
 end
 
+-- Declared here because the Farm path/coin helpers below use it before UI helpers.
+local function getHumanoid()
+    local char = player.Character
+    return char and char:FindFirstChildOfClass("Humanoid")
+end
+
 local function getPart(obj)
     if obj:IsA("BasePart") then
         return obj
@@ -814,11 +820,9 @@ local function getCoinApproachPosition(coin)
     local root = getHRP()
     local humanoid = getHumanoid()
     if not root or not humanoid then
-        return coinPosition - Vector3.new(0, cfg.depth, 0)
+        return coinPosition
     end
 
-    -- Find the collidable floor below the coin. This gives pathfinding a reachable
-    -- standing position instead of asking the character to move beneath the floor.
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
     local ignoreList = { player.Character }
@@ -829,16 +833,25 @@ local function getCoinApproachPosition(coin)
     params.FilterDescendantsInstances = ignoreList
     pcall(function() params.RespectCanCollide = true end)
 
-    local origin = coinPosition + Vector3.new(0, 2, 0)
-    local result = workspace:Raycast(origin, Vector3.new(0, -120, 0), params)
+    -- Measure the current rig's real root-to-floor offset. This works for both
+    -- R6 and R15 and avoids sending MoveTo to a point inside the floor.
+    local currentFloor = workspace:Raycast(root.Position, Vector3.new(0, -30, 0), params)
+    local standingOffset = humanoid.HipHeight + (root.Size.Y * 0.5)
+    if currentFloor then
+        standingOffset = math.max(root.Position.Y - currentFloor.Position.Y, 1)
+    end
+
+    -- Find the floor directly below the live coin. The coin folder is excluded
+    -- so the ray hits the walkable map geometry, not the collectible itself.
+    local origin = coinPosition + Vector3.new(0, 4, 0)
+    local result = workspace:Raycast(origin, Vector3.new(0, -200, 0), params)
     if result then
-        local standingOffset = humanoid.HipHeight + (root.Size.Y * 0.5) + 0.15
         return Vector3.new(coinPosition.X, result.Position.Y + standingOffset, coinPosition.Z)
     end
 
-    -- If there is no floor hit, pathfinding will try the coin's nearby level;
-    -- it will stop rather than clipping through geometry if no route exists.
-    return coinPosition - Vector3.new(0, math.max(cfg.depth, 2), 0)
+    -- Keep the target near the coin's height when no floor can be identified.
+    -- Pathfinding will reject it if the location is not connected to the navmesh.
+    return coinPosition + Vector3.new(0, standingOffset, 0)
 end
 
 local function pickCoin(fromPos)
@@ -955,7 +968,9 @@ end)
 -- MOVEMENT (Farm uses collision-aware PathfindingService navigation)
 --==================================================
 
+local farmHeartbeatErrorShown = false
 connect(RunService.Heartbeat, function()
+    local ok, err = pcall(function()
     if murderMovementPriority or selfStalker then
         cancelFarmMovement()
         return
@@ -999,6 +1014,17 @@ connect(RunService.Heartbeat, function()
     else
         cancelFarmMovement()
     end
+    end)
+
+    if not ok then
+        cancelFarmMovement()
+        if not farmHeartbeatErrorShown then
+            farmHeartbeatErrorShown = true
+            warn("[YouTube: TheSmiley] Farm movement error:", err)
+        end
+    else
+        farmHeartbeatErrorShown = false
+    end
 end)
 
 connect(RunService.Stepped, function()
@@ -1015,11 +1041,6 @@ end)
 --==================================================
 -- PLAYER / ESP / MISC HELPERS
 --==================================================
-
-local function getHumanoid()
-    local char = player.Character
-    return char and char:FindFirstChildOfClass("Humanoid")
-end
 
 local function applyPlayerStats()
     local hum = getHumanoid()
