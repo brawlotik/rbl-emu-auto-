@@ -2514,6 +2514,179 @@ if not Window then
     return
 end
 
+--==================================================
+-- DRAGGABLE MINIMIZE BUBBLE
+--==================================================
+-- The WindUI window can be minimized to a small floating TS circle.
+-- Clicking the circle restores the full window; dragging moves the circle.
+-- The ScreenGui is independent from WindUI so it remains visible while the
+-- main window is closed/minimized.
+
+local miniGui = Instance.new("ScreenGui")
+miniGui.Name = "YouTubeTheSmiley_MinimizeBubble"
+miniGui.ResetOnSpawn = false
+miniGui.IgnoreGuiInset = true
+miniGui.DisplayOrder = 10000
+miniGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+miniGui.Enabled = false
+
+local miniParent = nil
+if type(gethui) == "function" then
+    local ok, result = pcall(gethui)
+    if ok then miniParent = result end
+end
+if not miniParent then
+    miniParent = game:GetService("CoreGui")
+end
+local parentOK = pcall(function()
+    miniGui.Parent = miniParent
+end)
+if not parentOK then
+    local playerGui = player:FindFirstChildOfClass("PlayerGui") or player:WaitForChild("PlayerGui")
+    miniGui.Parent = playerGui
+end
+
+local miniButton = Instance.new("TextButton")
+miniButton.Name = "RestoreHubButton"
+miniButton.Size = UDim2.fromOffset(58, 58)
+miniButton.AnchorPoint = Vector2.zero
+miniButton.Position = UDim2.new(1, -78, 0.55, -29)
+miniButton.BackgroundColor3 = Color3.fromRGB(190, 42, 52)
+miniButton.BorderSizePixel = 0
+miniButton.AutoButtonColor = true
+miniButton.Text = "TS"
+miniButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+miniButton.TextSize = 18
+miniButton.Font = Enum.Font.GothamBold
+miniButton.ZIndex = 10001
+miniButton.Parent = miniGui
+
+local miniCorner = Instance.new("UICorner")
+miniCorner.CornerRadius = UDim.new(1, 0)
+miniCorner.Parent = miniButton
+
+local miniStroke = Instance.new("UIStroke")
+miniStroke.Color = Color3.fromRGB(255, 255, 255)
+miniStroke.Thickness = 2
+miniStroke.Transparency = 0.12
+miniStroke.Parent = miniButton
+
+local miniGradient = Instance.new("UIGradient")
+miniGradient.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, Color3.fromRGB(225, 55, 65)),
+    ColorSequenceKeypoint.new(1, Color3.fromRGB(125, 20, 35)),
+})
+miniGradient.Rotation = 45
+miniGradient.Parent = miniButton
+
+local function setMiniBubbleVisible(state)
+    if miniGui and miniGui.Parent then
+        miniGui.Enabled = state == true
+    end
+end
+
+local function restoreWindowFromBubble()
+    setMiniBubbleVisible(false)
+    local ok = pcall(function()
+        Window:Open()
+    end)
+    if not ok then
+        -- Fallback for older WindUI builds that expose Toggle but not Open.
+        local toggleOK = pcall(function()
+            Window:Toggle()
+        end)
+        if not toggleOK then
+            setMiniBubbleVisible(true)
+        end
+    end
+end
+
+local dragActive = false
+local dragInputType = nil
+local dragStartPoint = nil
+local dragStartPosition = nil
+local dragMoved = false
+
+connect(miniButton.InputBegan, function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+        dragActive = true
+        dragInputType = input.UserInputType
+        dragStartPoint = input.Position
+        dragStartPosition = miniButton.AbsolutePosition
+        dragMoved = false
+    end
+end)
+
+connect(UserInputService.InputChanged, function(input)
+    if not dragActive then return end
+
+    local isMouseMove = dragInputType == Enum.UserInputType.MouseButton1
+        and input.UserInputType == Enum.UserInputType.MouseMovement
+    local isTouchMove = dragInputType == Enum.UserInputType.Touch
+        and input.UserInputType == Enum.UserInputType.Touch
+
+    if not isMouseMove and not isTouchMove then return end
+
+    local delta = input.Position - dragStartPoint
+    if delta.Magnitude > 5 then
+        dragMoved = true
+    end
+
+    if dragMoved then
+        local camera = workspace.CurrentCamera
+        local viewport = camera and camera.ViewportSize or Vector2.new(800, 600)
+        local buttonSize = miniButton.AbsoluteSize
+        local x = math.clamp(dragStartPosition.X + delta.X, 6, math.max(6, viewport.X - buttonSize.X - 6))
+        local y = math.clamp(dragStartPosition.Y + delta.Y, 6, math.max(6, viewport.Y - buttonSize.Y - 6))
+        miniButton.Position = UDim2.fromOffset(x, y)
+    end
+end)
+
+connect(UserInputService.InputEnded, function(input)
+    if not dragActive then return end
+
+    local isMouseRelease = dragInputType == Enum.UserInputType.MouseButton1
+        and input.UserInputType == Enum.UserInputType.MouseButton1
+    local isTouchRelease = dragInputType == Enum.UserInputType.Touch
+        and input.UserInputType == Enum.UserInputType.Touch
+
+    if not isMouseRelease and not isTouchRelease then return end
+
+    dragActive = false
+    if not dragMoved then
+        restoreWindowFromBubble()
+    end
+    dragInputType = nil
+    dragStartPoint = nil
+    dragStartPosition = nil
+end)
+
+local function minimizeWindowToBubble()
+    setMiniBubbleVisible(true)
+    pcall(function()
+        Window:Close()
+    end)
+end
+
+-- Replace WindUI's built-in minimize with our floating-circle minimize button.
+-- If a particular WindUI build lacks these methods, the standard RightControl
+-- toggle still works and the OnClose/OnOpen callbacks manage the circle.
+pcall(function()
+    Window:DisableTopbarButtons({ "Minimize" })
+end)
+pcall(function()
+    Window:CreateTopbarButton("MinimizeToBubble", "minus", minimizeWindowToBubble, 990)
+end)
+pcall(function()
+    Window:OnClose(function()
+        if alive then setMiniBubbleVisible(true) end
+    end)
+    Window:OnOpen(function()
+        setMiniBubbleVisible(false)
+    end)
+end)
+
 local function unload()
     if not alive then return end
     alive = false
@@ -2532,6 +2705,9 @@ local function unload()
         pcall(function() fpsScreenGui:Destroy() end)
         fpsScreenGui = nil
         fpsLabel = nil
+    end
+    if miniGui then
+        pcall(function() miniGui:Destroy() end)
     end
     restoreVisualSettings()
     restoreHiddenLobbyFigures()
